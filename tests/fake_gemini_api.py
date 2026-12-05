@@ -89,6 +89,25 @@ def _generate(argv: list[str], stdin: str) -> int:
         }
         print(json.dumps(err), file=sys.stderr)
         return exit_code
+    fail_swapped_sub = os.environ.get("FAKE_GEMINI_FAIL_SWAPPED_SUBSTR")
+    if fail_swapped_sub is not None:
+        prompt_text = argv[1] if len(argv) > 1 else ""
+        pos_a = prompt_text.find("- Clip A (")
+        pos_b = prompt_text.find("- Clip B (")
+        if (
+            pos_b != -1
+            and (pos_a == -1 or pos_b < pos_a)
+            and (not fail_swapped_sub or fail_swapped_sub in prompt_text)
+        ):
+            err = {
+                "error": "simulated swapped failure",
+                "error_type": "validation_error",
+                "exit_code": 1,
+                "hints": [],
+                "message": "simulated swapped failure",
+            }
+            print(json.dumps(err), file=sys.stderr)
+            return 1
     reply_path = os.environ.get("FAKE_GEMINI_REPLY")
     swapped_path = os.environ.get("FAKE_GEMINI_REPLY_SWAPPED")
     if swapped_path:

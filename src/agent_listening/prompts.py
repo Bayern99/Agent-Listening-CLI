@@ -47,6 +47,7 @@ class ClipView:
     offset_s: float
     source_duration_s: float
     channels: int
+    note: str | None = None
 
 
 @dataclass(frozen=True)
@@ -84,7 +85,8 @@ def _clip_line(clip: ClipView) -> str:
             f", an excerpt starting {clip.offset_s:.2f} s into a {clip.source_duration_s:.2f} s recording; "
             "give times relative to the start of the clip"
         )
-    return f"- Clip {clip.label} ({clip.role}): {clip.duration_s:.2f} s{excerpt}."
+    extra = f" [{clip.note}]" if clip.note else ""
+    return f"- Clip {clip.label} ({clip.role}): {clip.duration_s:.2f} s{excerpt}{extra}."
 
 
 def _context_block(context: ContextView) -> str:

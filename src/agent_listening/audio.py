@@ -1952,21 +1952,48 @@ def _profile_arrays(data: npt.NDArray[Any], sr: int, base_s: float) -> dict[str,
     if open_peaks["mid"] and open_peaks["high"]:
         oct_err_mh = round(1200.0 * float(np.log2(open_peaks["high"] / (2.0 * open_peaks["mid"]))), 1)
 
-    # Start vs end upper-register (>180 Hz) pitch contour shift
+    # Start vs end upper-register (>180 Hz) pitch contour shift (0.5 s active-span boundary windows)
     drift_st: float | None = None
     start_hi_hz: float | None = None
     end_hi_hz: float | None = None
-    if dur_s >= 2.0:
-        seg_s = mono[: min(n_samples, int(1.0 * sr))]
-        seg_e = mono[max(0, n_samples - int(1.0 * sr)) :]
-        ms = np.abs(np.fft.rfft(seg_s * np.hanning(seg_s.size), nfft_p))
-        me = np.abs(np.fft.rfft(seg_e * np.hanning(seg_e.size), nfft_p))
-        f_s_pk, _ = _parabolic_peak_hz(ms, freqs_p, 180.0, 1600.0, sr, nfft_p)
-        f_e_pk, _ = _parabolic_peak_hz(me, freqs_p, 180.0, 1600.0, sr, nfft_p)
-        if f_s_pk and f_e_pk:
-            start_hi_hz = round(f_s_pk, 1)
-            end_hi_hz = round(f_e_pk, 1)
-            drift_st = round(12.0 * float(np.log2(f_e_pk / f_s_pk)), 1)
+    if dur_s >= 1.0:
+        win_c = min(n_samples, int(0.5 * sr))
+        blk_c = max(1, int(0.02 * sr))
+        n_blk_c = n_samples // blk_c
+        if win_c >= 256 and n_blk_c >= 1:
+            rms_b = np.sqrt(np.mean(mono[: n_blk_c * blk_c].reshape(n_blk_c, blk_c) ** 2, axis=1))
+            peak_rms = float(rms_b.max()) if rms_b.size else 0.0
+            act_b = np.nonzero(rms_b > max(peak_rms * 0.05, 1e-4))[0]
+            if act_b.size:
+                s0_c = int(act_b[0]) * blk_c
+                s1_c = min(n_samples, (int(act_b[-1]) + 1) * blk_c)
+                seg_s = mono[:0]
+                seg_e = mono[:0]
+                if s1_c - s0_c >= 2 * win_c:
+                    seg_s = mono[s0_c : s0_c + win_c]
+                    seg_e = mono[s1_c - win_c : s1_c]
+                elif s1_c - s0_c >= win_c and n_samples >= 2 * win_c:
+                    s0_adj = min(s0_c, n_samples - 2 * win_c)
+                    e0_adj = min(n_samples - win_c, max(s0_adj + win_c, s1_c - win_c))
+                    seg_s = mono[s0_adj : s0_adj + win_c]
+                    seg_e = mono[e0_adj : e0_adj + win_c]
+                if (
+                    seg_s.size == win_c
+                    and seg_e.size == win_c
+                    and float(np.sqrt(np.mean(seg_s**2))) > 1e-4
+                    and float(np.sqrt(np.mean(seg_e**2))) > 1e-4
+                ):
+                    nfft_c = max(nfft_p, 1 << (win_c - 1).bit_length())
+                    freqs_c = freqs_p if nfft_c == nfft_p else np.fft.rfftfreq(nfft_c, 1.0 / sr)
+                    ms = np.abs(np.fft.rfft(seg_s * np.hanning(win_c), nfft_c))
+                    me = np.abs(np.fft.rfft(seg_e * np.hanning(win_c), nfft_c))
+                    f_s_pk, _ = _parabolic_peak_hz(ms, freqs_c, 180.0, 1600.0, sr, nfft_c)
+                    f_e_pk, _ = _parabolic_peak_hz(me, freqs_c, 180.0, 1600.0, sr, nfft_c)
+                    if f_s_pk and f_e_pk:
+                        start_hi_hz = round(f_s_pk, 1)
+                        end_hi_hz = round(f_e_pk, 1)
+                        drift_val = round(12.0 * float(np.log2(f_e_pk / f_s_pk)), 1)
+                        drift_st = 0.0 if drift_val == 0.0 else drift_val
 
     # 5. CASA beating modulation & roughness
     rough_med = round(_roughness_median(mag[mid_sl], freqs, step=4), 3) if mid_sl.stop > mid_sl.start else 0.0
@@ -2148,9 +2175,14 @@ def diagnostic_residual(
         raise IdentityError("input changed since identification")
     a_lo = max(0, round(span[0] * sr))
     a_hi = min(a.format.frames, round(span[1] * sr))
-    b_lo = max(0, round((span[0] + lag_s) * sr))
+    b_lo_raw = a_lo + round(lag_s * sr)
+    if b_lo_raw < 0:
+        a_lo += -b_lo_raw
+        b_lo = 0
+    else:
+        b_lo = b_lo_raw
     n = min(a_hi - a_lo, b.format.frames - b_lo)
-    if n <= 0:
+    if a_lo >= a.format.frames or b_lo >= b.format.frames or n <= 0:
         raise AudioError("diagnostic_residual span out of bounds")
     xa = _read_frames(Path(a.path), a_lo, n)
     xb = _read_frames(Path(b.path), b_lo, n)
@@ -2159,7 +2191,7 @@ def diagnostic_residual(
         xb = xb.mean(axis=1, keepdims=True)
     diff, gain_db = _normalize_peak(xb - xa)
     tr = _write_diagnostic(
-        b, cache_dir, "residual", diff, a_lo / sr, sr, f"{a.sha256[:12]}:{a_lo}:{b_lo}:{n}"
+        b, cache_dir, "residual", diff, b_lo / sr, sr, f"{a.sha256[:12]}:{a_lo}:{b_lo}:{n}"
     )
     return tr, gain_db
 

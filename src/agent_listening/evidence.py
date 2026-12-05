@@ -6,6 +6,7 @@ Stdlib only. Times are seconds in the original input's time base.
 from __future__ import annotations
 
 import json
+import math
 import re
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import MISSING, dataclass, fields, is_dataclass, replace
@@ -458,13 +459,18 @@ class ClipInfo:
     offset_s: float
     duration_s: float
     input_duration_s: float
+    time_scale: float = 1.0
+
+    def __post_init__(self) -> None:
+        _require(
+            not isinstance(self.time_scale, bool) and math.isfinite(self.time_scale) and self.time_scale > 0,
+            "time_scale must be finite and positive",
+        )
 
 
-def _locus_in_range(
-    clip_loci: Sequence[tuple[ClipInfo, float, float]], clip_durations: Mapping[str, float]
-) -> Check:
+def _locus_in_range(clip_loci: Sequence[tuple[ClipInfo, float, float]]) -> Check:
     for clip, start, end in clip_loci:
-        limit = clip_durations[clip.input] + LOCUS_TOLERANCE_S
+        limit = clip.duration_s + LOCUS_TOLERANCE_S
         if not (0 <= start <= end and end <= limit):
             return Check(
                 name=LOCUS_CHECK,
@@ -486,7 +492,6 @@ def claims_from_model(
     raw_claims = payload.get("claims") if isinstance(payload, dict) else None
     if not isinstance(raw_claims, list):
         return (), ("payload.claims missing or not a list",)
-    clip_durations = {clip.input: clip.duration_s for clip in clips.values()}
     first_clip = next(iter(clips.values()), None)
     for index, item in enumerate(raw_claims):
         cid = f"{id_prefix}{index}"
@@ -539,6 +544,9 @@ def claims_from_model(
             except (KeyError, TypeError, ValueError):
                 problems.append(f"{cid}: locus {li} has non-numeric times")
                 continue
+            if not (math.isfinite(cstart) and math.isfinite(cend)):
+                problems.append(f"{cid}: locus {li} has non-finite times")
+                continue
             voice = raw_loc.get("voice")
             clip_loci.append((clip, cstart, cend, voice if isinstance(voice, str) else None))
 
@@ -552,13 +560,13 @@ def claims_from_model(
         elif not clip_loci:
             check = Check(name=LOCUS_CHECK, result="fail", detail="no locus")
         else:
-            check = _locus_in_range([(c, s, e) for c, s, e, _ in clip_loci], clip_durations)
+            check = _locus_in_range([(c, s, e) for c, s, e, _ in clip_loci])
 
         loci = tuple(
             Locus(
                 input=clip.input,
-                start=max(0.0, s + clip.offset_s),
-                end=max(0.0, e + clip.offset_s),
+                start=max(0.0, s * clip.time_scale + clip.offset_s),
+                end=max(0.0, e * clip.time_scale + clip.offset_s),
                 voice=v,
             )
             for clip, s, e, v in clip_loci

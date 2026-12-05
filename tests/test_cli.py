@@ -1100,3 +1100,708 @@ def test_compare_auto_direct_voi_probe_uses_diagnostic_transforms_and_order_gate
     assert all("Clip RES" in g["argv"][1] for g in gens)
     assert not [c for c in ev["claims"] if c["origin"] == "model" and c["relation"] == "differs"]
     assert any(lim.startswith("ORDER_INCONSISTENT_INTERCEPTED") for lim in ev["limitations"])
+    assert "inconsistent" not in ev["summary"]
+    assert "empty" not in ev["summary"]
+
+
+def _expected_instructions_sha256(gens: list[dict]) -> str:
+    """Hash exact (system, prompt, schema) payloads logged by fake_gemini_api in submission order."""
+    import hashlib
+
+    def _order_key(entry: dict) -> tuple[int, int]:
+        prompt = entry["argv"][1]
+        is_fu = 1 if "deterministic measurement shows" in prompt else 0
+        pos_a = prompt.find("- Clip A (")
+        pos_b = prompt.find("- Clip B (")
+        is_swapped = 1 if (pos_b != -1 and (pos_a == -1 or pos_b < pos_a)) else 0
+        return (is_fu, is_swapped)
+
+    ordered = sorted(gens, key=_order_key)
+    parts: list[str] = []
+    for entry in ordered:
+        argv = entry["argv"]
+        system = argv[argv.index("--system") + 1]
+        schema = json.loads(entry["stdin"])["response_format"]["schema"]
+        parts.append(system + "\n" + argv[1] + "\n" + json.dumps(schema, sort_keys=True, ensure_ascii=False))
+    return hashlib.sha256("\n".join(parts).encode()).hexdigest()
+
+
+def _voi_pair(tmp_path):
+    """Stereo pair with a VoI=True complex timbre/content substitution in 1.0-2.0 s."""
+    t = np.arange(int(3.0 * SR)) / SR
+    rng = np.random.default_rng(9)
+    base = 0.15 * np.sin(2 * np.pi * 220 * t) + 0.10 * np.sin(2 * np.pi * 330 * t)
+    mod = base.copy()
+    lo, hi = int(1.0 * SR), int(2.0 * SR)
+    mod[lo:hi] = 0.18 * rng.standard_normal(hi - lo)
+    return _write_pair(tmp_path, np.stack([base] * 2, axis=1), np.stack([mod] * 2, axis=1))
+
+
+def test_compare_mushra_no_model_call_on_zero_voi_and_disjoint_stereo_phase(tmp_path):
+    """In auto mode, --mushra never forces model calls on near-null, phase-only, or VoI=0 pairs."""
+    rng = np.random.default_rng(17)
+    t = np.arange(int(2.5 * SR)) / SR
+    # Frequency-disjoint stereo channels with independent random start phases
+    l1 = 0.18 * np.sin(2 * np.pi * 220 * t + 0.2) + 0.08 * np.sin(2 * np.pi * 440 * t + 1.1)
+    r1 = 0.18 * np.sin(2 * np.pi * 697 * t + 0.7) + 0.08 * np.sin(2 * np.pi * 1394 * t + 2.3)
+    l2 = 0.18 * np.sin(2 * np.pi * 220 * t + 2.5) + 0.08 * np.sin(2 * np.pi * 440 * t + 4.0)
+    r2 = 0.18 * np.sin(2 * np.pi * 697 * t + 3.9) + 0.08 * np.sin(2 * np.pi * 1394 * t + 5.1)
+    st_a = np.stack([l1, r1], axis=1)
+    st_phase = np.stack([l2, r2], axis=1)
+    st_null = st_a + rng.normal(0, 1e-5, st_a.shape)
+
+    env, log = _env(tmp_path)
+    for name, b_arr in (("null", st_null), ("flip", -st_a), ("disjoint_phase", st_phase)):
+        pa, pb = _write_pair(tmp_path / name if (tmp_path / name).exists() else tmp_path, st_a, b_arr)
+        proc = _run(["compare", str(pa), str(pb), "--mushra"], env)
+        assert proc.returncode == 0, proc.stderr
+        ev = json.loads(proc.stdout)
+        assert ev["claims"] == [], name
+        assert "DETERMINISTIC_PRE_SCREEN_NO_MODEL_CALL" in ev["limitations"], name
+        assert not log.exists() or [e for e in read_log(log) if e["argv"][:1] == ["generate"]] == []
+
+    # Clear deterministic gain (VoI=0) with --mushra also stays deterministic with 0 model calls
+    ga, gb = _compare_pair(tmp_path, [(1.5, 3.0, 2.5)])
+    proc_g = _run(["compare", str(ga), str(gb), "--mushra"], env)
+    assert proc_g.returncode == 0, proc_g.stderr
+    assert not log.exists() or [e for e in read_log(log) if e["argv"][:1] == ["generate"]] == []
+
+    # Explicit --question warrants a model call and engages MUSHRA screening
+    pa, pb = _write_pair(tmp_path, st_a, st_null)
+    proc_q = _run(["compare", str(pa), str(pb), "--mushra", "--question", "any shimmer?"], env)
+    assert proc_q.returncode == 0, proc_q.stderr
+    gens = [e for e in read_log(log) if e["argv"][:1] == ["generate"]]
+    assert len(gens) == 1
+    assert "hidden_ref_label" in gens[0]["argv"][1]
+
+
+def test_compare_hard_interception_does_not_leak_unscreened_summary(tmp_path):
+    """Rejected MUSHRA or order-inconsistent calls never leak their raw summary strings."""
+    a, b = _compare_pair(tmp_path, [(1.0, 2.5, 3.0)])
+    bad_mushra_main = {
+        "summary": "LEAKED_MUSHRA_MAIN_SUMMARY",
+        "hidden_ref_label": "C1",
+        "hidden_anchor_label": "C1",
+        "claims": [
+            {
+                "text": "bogus claim",
+                "aspect": "dynamics",
+                "scale": "event",
+                "loci": [{"clip": "A", "start": 1.0, "end": 2.5}],
+                "relation": "differs",
+                "basis": "audio",
+                "confidence": "high",
+            }
+        ],
+    }
+    bad_mushra_fu = {
+        "summary": "LEAKED_MUSHRA_FU_SUMMARY",
+        "hidden_ref_label": "C2",
+        "hidden_anchor_label": "C2",
+        "claims": [],
+    }
+    # 1. Non-CB --mushra main + follow-up both fail MUSHRA -> neither summary leaks
+    env, _ = _env(tmp_path, FAKE_GEMINI_REPLIES=_replies_env(tmp_path, [bad_mushra_main, bad_mushra_fu]))
+    proc = _run(["compare", str(a), str(b), "--mushra", "--probe-mode", "always", "--follow-up", "1"], env)
+    assert proc.returncode == 0, proc.stderr
+    ev = json.loads(proc.stdout)
+    assert "LEAKED_MUSHRA_MAIN_SUMMARY" not in ev["summary"]
+    assert "LEAKED_MUSHRA_FU_SUMMARY" not in ev["summary"]
+    assert "MUSHRA" in ev["summary"]
+    (tmp_path / "fake-gemini.log").unlink(missing_ok=True)
+
+    # 2. Counterbalanced main call fails order-consistency -> neither run summary leaks
+    r1 = {
+        "summary": "LEAKED_CB_RUN1",
+        "claims": [
+            {
+                "text": "hallucinated pitch",
+                "aspect": "pitch",
+                "scale": "event",
+                "loci": [{"clip": "A", "start": 1.0, "end": 2.5}],
+                "relation": "differs",
+                "basis": "audio",
+                "confidence": "high",
+            }
+        ],
+    }
+    r2 = {"summary": "LEAKED_CB_RUN2", "claims": []}
+    p1, p2 = tmp_path / "cb1.json", tmp_path / "cb2.json"
+    p1.write_text(json.dumps(r1))
+    p2.write_text(json.dumps(r2))
+    env2, _ = _env(tmp_path, FAKE_GEMINI_REPLY=str(p1), FAKE_GEMINI_REPLY_SWAPPED=str(p2))
+    proc2 = _run(
+        ["compare", str(a), str(b), "--counterbalance", "--probe-mode", "always", "--follow-up", "0"], env2
+    )
+    assert proc2.returncode == 0, proc2.stderr
+    ev2 = json.loads(proc2.stdout)
+    assert "LEAKED_CB_RUN1" not in ev2["summary"]
+    assert "LEAKED_CB_RUN2" not in ev2["summary"]
+    assert "order-consistency" in ev2["summary"]
+
+    # 3. Counterbalanced + MUSHRA main call fails MUSHRA -> summary does not leak
+    env3, _ = _env(tmp_path, FAKE_GEMINI_REPLY=_reply(tmp_path, bad_mushra_main))
+    proc3 = _run(
+        [
+            "compare",
+            str(a),
+            str(b),
+            "--counterbalance",
+            "--mushra",
+            "--probe-mode",
+            "always",
+            "--follow-up",
+            "0",
+        ],
+        env3,
+    )
+    assert proc3.returncode == 0, proc3.stderr
+    ev3 = json.loads(proc3.stdout)
+    assert "LEAKED_MUSHRA_MAIN_SUMMARY" not in ev3["summary"]
+
+    # 4. Direct VoI probe fast path with failing MUSHRA -> summary falls back to det claims, never leaks
+    va, vb = _voi_pair(tmp_path)
+    bad_voi = {
+        "summary": "LEAKED_VOI_MUSHRA_SUMMARY",
+        "hidden_ref_label": "C1",
+        "hidden_anchor_label": "C1",
+        "claims": [
+            {
+                "text": "unreliable voi claim",
+                "aspect": "timbre",
+                "scale": "event",
+                "loci": [{"clip": "A", "start": 1.0, "end": 2.0}],
+                "relation": "differs",
+                "basis": "audio",
+                "confidence": "high",
+            }
+        ],
+    }
+    env4, _ = _env(tmp_path, FAKE_GEMINI_REPLY=_reply(tmp_path, bad_voi))
+    proc4 = _run(["compare", str(va), str(vb), "--mushra"], env4)
+    assert proc4.returncode == 0, proc4.stderr
+    ev4 = json.loads(proc4.stdout)
+    assert not [c for c in ev4["claims"] if c["origin"] == "model"]
+    assert "LEAKED_VOI_MUSHRA_SUMMARY" not in ev4["summary"]
+    assert any(lim.startswith("MUSHRA_CALIBRATION_FAILED") for lim in ev4["limitations"])
+
+
+def test_compare_counterbalance_follow_ups_are_counterbalanced_and_order_gated(tmp_path):
+    """Under compare --counterbalance, follow_ups run both A/B and B/A concurrently and order-gate claims."""
+    a, b = _compare_pair(tmp_path, [(1.0, 2.5, 3.0)])
+    # Case 1: A/B returns a differs-claim while B/A returns none -> main & follow-up both intercepted
+    fu_a = {
+        "summary": "LEAKED_FU_A",
+        "claims": [
+            {
+                "text": "order-inconsistent follow-up pitch claim",
+                "aspect": "pitch",
+                "scale": "event",
+                "loci": [{"clip": "A", "start": 1.0, "end": 2.5}],
+                "relation": "differs",
+                "basis": "audio",
+                "confidence": "high",
+            }
+        ],
+    }
+    fu_b = {"summary": "LEAKED_FU_B", "claims": []}
+    # Main A/B is intercepted by order-consistency (0 surviving differs), leaving [1.0, 2.5] uncovered
+    # so follow-up fires and must also run counterbalanced and intercept the inconsistent follow-up.
+    p1, p2 = tmp_path / "f1.json", tmp_path / "f2.json"
+    p1.write_text(json.dumps(fu_a))
+    p2.write_text(json.dumps(fu_b))
+    env, log = _env(tmp_path, FAKE_GEMINI_REPLY=str(p1), FAKE_GEMINI_REPLY_SWAPPED=str(p2))
+    proc = _run(
+        ["compare", str(a), str(b), "--counterbalance", "--probe-mode", "always", "--follow-up", "1"], env
+    )
+    assert proc.returncode == 0, proc.stderr
+    ev = json.loads(proc.stdout)
+    gens = [e for e in read_log(log) if e["argv"][:1] == ["generate"]]
+    assert len(gens) == 4  # 2 main + 2 counterbalanced follow-up
+    fu_gens = [g for g in gens if "deterministic measurement shows" in g["argv"][1]]
+    assert len(fu_gens) == 2
+    orders = [g["argv"][1].index("- Clip A (") < g["argv"][1].index("- Clip B (") for g in fu_gens]
+    assert sorted(orders) == [False, True]
+    assert not [c for c in ev["claims"] if c["origin"] == "model" and c["relation"] == "differs"]
+    assert "LEAKED_FU_A" not in ev["summary"] and "LEAKED_FU_B" not in ev["summary"]
+    assert ev["producer"]["instructions_sha256"] == _expected_instructions_sha256(gens)
+    log.unlink()
+
+    # Case 2: consistent follow-up survives with both f0_ and fk0_ order-consistent
+    ok_fu = {
+        "summary": "consistent dynamics boost",
+        "claims": [
+            {
+                "text": "louder passage",
+                "aspect": "dynamics",
+                "scale": "event",
+                "loci": [{"clip": "A", "start": 1.0, "end": 2.5}],
+                "relation": "differs",
+                "basis": "audio",
+                "confidence": "high",
+            }
+        ],
+    }
+    env2, log2 = _env(
+        tmp_path,
+        FAKE_GEMINI_REPLIES=_replies_env(tmp_path, [UNCHANGED_REPLY, UNCHANGED_REPLY, ok_fu, ok_fu]),
+    )
+    proc2 = _run(
+        ["compare", str(a), str(b), "--counterbalance", "--probe-mode", "always", "--follow-up", "1"], env2
+    )
+    assert proc2.returncode == 0, proc2.stderr
+    ev2 = json.loads(proc2.stdout)
+    gens2 = [e for e in read_log(log2) if e["argv"][:1] == ["generate"]]
+    assert len(gens2) == 4
+    fu_claims = [c for c in ev2["claims"] if c["id"].startswith(("f0_", "fk0_"))]
+    assert len(fu_claims) == 2
+    for fc in fu_claims:
+        checks = {ch["name"]: ch["result"] for ch in fc["checks"]}
+        assert checks["order-consistency"] == "pass"
+        assert checks["measurement-guided"] == "pass"
+        assert checks["signal-difference"] == "pass"
+    assert ev2["producer"]["instructions_sha256"] == _expected_instructions_sha256(gens2)
+
+
+def test_compare_instructions_sha256_hashes_real_prompts(tmp_path):
+    """producer.instructions_sha256 hashes the exact prompts sent in VoI fast path and main follow-ups."""
+    # 1. Direct VoI probe fast path (single + counterbalanced)
+    va, vb = _voi_pair(tmp_path)
+    reply_v = {
+        "summary": "noise replaces tone",
+        "claims": [
+            {
+                "text": "broadband noise replaces harmonic tones",
+                "aspect": "timbre",
+                "scale": "event",
+                "loci": [{"clip": "A", "start": 1.0, "end": 2.0}],
+                "relation": "differs",
+                "basis": "audio",
+                "confidence": "high",
+            }
+        ],
+    }
+    for extra_args in ([], ["--counterbalance"]):
+        env, log = _env(tmp_path, FAKE_GEMINI_REPLY=_reply(tmp_path, reply_v))
+        proc = _run(["compare", str(va), str(vb), *extra_args], env)
+        assert proc.returncode == 0, proc.stderr
+        ev = json.loads(proc.stdout)
+        gens = [e for e in read_log(log) if e["argv"][:1] == ["generate"]]
+        assert len(gens) == (2 if extra_args else 1)
+        assert ev["producer"]["instructions_sha256"] == _expected_instructions_sha256(gens)
+        # Ensure we are NOT hashing a fabricated region=(0.0, 1.0) prompt
+        assert "0.00 s to 1.00 s" not in gens[0]["argv"][1]
+        log.unlink()
+
+    # 2. Main compare + follow-up (_run_single path)
+    a, b = _compare_pair(tmp_path, [(1.0, 2.0, 3.0)])
+    env2, log2 = _env(
+        tmp_path, FAKE_GEMINI_REPLIES=_replies_env(tmp_path, [UNCHANGED_REPLY, _follow_reply()])
+    )
+    proc2 = _run(["compare", str(a), str(b), "--probe-mode", "always"], env2)
+    assert proc2.returncode == 0, proc2.stderr
+    ev2 = json.loads(proc2.stdout)
+    gens2 = [e for e in read_log(log2) if e["argv"][:1] == ["generate"]]
+    assert len(gens2) == 2
+    assert ev2["producer"]["instructions_sha256"] == _expected_instructions_sha256(gens2)
+
+
+def test_diagnostic_probe_symmetric_pairs_and_slow_time_scale(tmp_path):
+    """Diagnostic probes emit symmetric *_A/*_B pairs ordered by swapped and scale SLOW loci by 0.5x."""
+    from agent_listening import audio, evidence, tasks
+
+    t = np.arange(int(4.0 * SR)) / SR
+    base = 0.2 * np.sin(2 * np.pi * 440 * t)
+    a_wav, b_wav = _write_pair(
+        tmp_path, np.stack([base, base], axis=1), np.stack([base * 1.2, base * 0.6], axis=1)
+    )
+    inputs = (audio.identify(a_wav, "A", "before"), audio.identify(b_wav, "B", "after"))
+    opts = tasks.Options(cache_dir=tmp_path / "cache")
+
+    for kind, metrics, pair_labels in (
+        ("stereo", {}, ("SIDE_A", "SIDE_B")),
+        ("articulation", {}, ("SLOW_A", "SLOW_B")),
+        ("resonance", {"peak_hz": 1500.0}, ("BAND_A", "BAND_B")),
+    ):
+        diff = evidence.Measurement(
+            id="m2",
+            kind="signal-difference",
+            inputs=("A", "B"),
+            method="test",
+            params={},
+            result={
+                "available": True,
+                "lag_s": 0.0,
+                "diagnoses": [{"start": 1.5, "end": 2.5, "change_kind": kind, "metrics": metrics}],
+            },
+        )
+        reg = {"start": 1.5, "end": 2.5}
+        v_ab, tr_ab, info_ab, _, _ = tasks._build_diagnostic_probe(
+            inputs,
+            diff,
+            (0.5, 3.5),
+            (0.5, 3.5),
+            reg,
+            opts,
+            include_transforms=True,
+            mushra=False,
+            swapped=False,
+        )
+        v_ba, tr_ba, info_ba, _, _ = tasks._build_diagnostic_probe(
+            inputs,
+            diff,
+            (0.5, 3.5),
+            (0.5, 3.5),
+            reg,
+            opts,
+            include_transforms=True,
+            mushra=False,
+            swapped=True,
+        )
+        lbl_ab = [v.label for v in v_ab]
+        lbl_ba = [v.label for v in v_ba]
+        assert pair_labels[0] in lbl_ab and pair_labels[1] in lbl_ab
+        assert lbl_ab.index(pair_labels[0]) < lbl_ab.index(pair_labels[1])
+        assert lbl_ba.index(pair_labels[1]) < lbl_ba.index(pair_labels[0])
+        assert len(v_ab) == len(tr_ab) and len(v_ba) == len(tr_ba)
+        assert [tr.input for tr in tr_ab[-2:]] == ["A", "B"]
+        assert [tr.input for tr in tr_ba[-2:]] == ["B", "A"]
+        if kind == "articulation":
+            assert info_ab["SLOW_A"].time_scale == pytest.approx(0.5)
+            assert info_ab["SLOW_B"].time_scale == pytest.approx(0.5)
+            assert info_ba["SLOW_A"].time_scale == pytest.approx(0.5)
+            assert info_ba["SLOW_B"].time_scale == pytest.approx(0.5)
+            claims_s, probs_s = evidence.claims_from_model(
+                {
+                    "summary": "s",
+                    "claims": [
+                        {
+                            "text": "sharper attack",
+                            "aspect": "articulation",
+                            "scale": "event",
+                            "loci": [{"clip": "SLOW_B", "start": 2.0, "end": 4.0}],
+                            "relation": "differs",
+                            "basis": "audio",
+                            "confidence": "high",
+                        }
+                    ],
+                },
+                info_ab,
+            )
+            assert probs_s == ()
+            assert claims_s[0].checks[0].result == "pass"
+            # offset_s=0.5 + [2.0, 4.0] * 0.5 == [1.5, 2.5] in original input time
+            assert claims_s[0].loci[0].input == "B"
+            assert claims_s[0].loci[0].start == pytest.approx(1.5, abs=0.01)
+            assert claims_s[0].loci[0].end == pytest.approx(2.5, abs=0.01)
+
+    # End-to-end CLI test on a real timing edit: SLOW_A/SLOW_B appear and SLOW_B locus maps by 0.5x
+    t4 = np.arange(int(4.0 * SR)) / SR
+    step = 0.5
+    v1, v2 = np.zeros_like(t4), np.zeros_like(t4)
+    for i, f0 in enumerate((110.0, 130.8, 146.8, 130.8, 110.0, 123.5, 130.8, 110.0)):
+        loc = t4 - i * step
+        on = (loc >= 0) & (loc < step)
+        env_n = np.minimum(1.0, loc[on] / 0.015) * np.exp(-3.0 * loc[on] / step)
+        v1[on] += 0.18 * env_n * (np.sin(2 * np.pi * f0 * loc[on]) + 0.4 * np.sin(4 * np.pi * f0 * loc[on]))
+        v2[on] += 0.16 * env_n * np.sin(2 * np.pi * 3.0 * f0 * loc[on])
+    w = ((t4 >= 1.5) & (t4 <= 3.0)).astype(float)
+    d_samp = int(0.2 * SR)
+    ta, tb = _write_pair(
+        tmp_path,
+        np.stack([v1 + v2] * 2, axis=1),
+        np.stack([v1 * (1 - w) + np.concatenate([np.zeros(d_samp), v1[:-d_samp]]) * w + v2] * 2, axis=1),
+    )
+    # Determine exact MUSHRA label order so the follow-up claim survives and we verify its scaled locus
+    import hashlib
+
+    import jsonschema
+
+    ia_t = audio.identify(ta, "A", "before")
+    ib_t = audio.identify(tb, "B", "after")
+    diff_t = audio.signal_difference(ia_t, ib_t)
+    reg0 = diff_t.result["diagnoses"][0]
+    win_lo = max(0.0, float(reg0["start"]) - 2.0)
+    win_hi = min(ia_t.format.duration_s, float(reg0["end"]) + 2.0)
+    ref_first = (hashlib.sha256(f"{ia_t.sha256}:{win_lo:.2f}:{win_hi:.2f}".encode()).digest()[0] % 2) == 0
+    exp_ref, exp_anc = ("C1", "C2") if ref_first else ("C2", "C1")
+    slow_reply = {
+        "summary": "delayed entry",
+        "hidden_ref_label": exp_ref,
+        "hidden_anchor_label": exp_anc,
+        "claims": [
+            {
+                "text": "voice delayed on SLOW_B",
+                "aspect": "rhythm",
+                "scale": "event",
+                "loci": [{"clip": "SLOW_B", "start": 3.0, "end": 5.0}],
+                "relation": "differs",
+                "basis": "audio",
+                "confidence": "high",
+            }
+        ],
+    }
+    env_t, log_t = _env(tmp_path, FAKE_GEMINI_REPLIES=_replies_env(tmp_path, [UNCHANGED_REPLY, slow_reply]))
+    proc_t = _run(
+        ["compare", str(ta), str(tb), "--probe-mode", "always", "--mushra", "--follow-up", "1"], env_t
+    )
+    assert proc_t.returncode == 0, proc_t.stderr
+    ev_t = json.loads(proc_t.stdout)
+    schema = json.loads((SRC / "agent_listening" / "evidence-1.schema.json").read_text())
+    jsonschema.validate(ev_t, schema)
+    gens_t = [e for e in read_log(log_t) if e["argv"][:1] == ["generate"]]
+    assert len(gens_t) == 2
+    fu_prompt = gens_t[1]["argv"][1]
+    assert "- Clip SLOW_A (" in fu_prompt and "- Clip SLOW_B (" in fu_prompt
+    assert fu_prompt.index("- Clip SLOW_A (") < fu_prompt.index("- Clip SLOW_B (")
+    fclaim = next(c for c in ev_t["claims"] if c["id"] == "f0_0")
+    assert fclaim["status"] == "consistent"
+    assert fclaim["loci"][0]["input"] == "B"
+    assert fclaim["loci"][0]["start"] == pytest.approx(win_lo + 1.5, abs=0.05)
+    assert fclaim["loci"][0]["end"] == pytest.approx(win_lo + 2.5, abs=0.05)
+
+    # Short windows (< 4096 samples, where phase vocoder cannot produce a genuine 2x stretch) omit SLOW_A/B
+    short_arr = np.stack([0.2 * np.sin(2 * np.pi * 440 * np.arange(2200) / SR)] * 2, axis=1)
+    short_dir = tmp_path / "short"
+    short_dir.mkdir()
+    sa_w, sb_w = _write_pair(short_dir, short_arr, short_arr)
+    short_inputs = (audio.identify(sa_w, "A", "before"), audio.identify(sb_w, "B", "after"))
+    short_diff = evidence.Measurement(
+        id="m2",
+        kind="signal-difference",
+        inputs=("A", "B"),
+        method="test",
+        params={},
+        result={
+            "available": True,
+            "lag_s": 0.0,
+            "diagnoses": [{"start": 0.0, "end": 0.08, "change_kind": "articulation", "metrics": {}}],
+        },
+    )
+    v_sh, _, info_sh, _, _ = tasks._build_diagnostic_probe(
+        short_inputs,
+        short_diff,
+        (0.0, short_inputs[0].format.duration_s),
+        (0.0, short_inputs[1].format.duration_s),
+        {"start": 0.0, "end": 0.08},
+        opts,
+        include_transforms=True,
+        mushra=False,
+    )
+    assert "SLOW_A" not in info_sh and "SLOW_B" not in info_sh
+    assert all(v.label not in ("SLOW_A", "SLOW_B") for v in v_sh)
+
+
+def test_compare_voi_delivers_context_and_handles_partial_cb_failure(tmp_path):
+    """Direct VoI probes include supplied --context; partial CB failures never fabricate completion."""
+    va, vb = _voi_pair(tmp_path)
+    ctx = tmp_path / "score.scd"
+    ctx.write_text("// VOI_CONTEXT_MARKER_99\n")
+
+    # 1. Direct VoI fast path delivers supplied --context text in prompt
+    env_c, log_c = _env(tmp_path)
+    proc_c = _run(["compare", str(va), str(vb), "--context", str(ctx)], env_c)
+    assert proc_c.returncode == 0, proc_c.stderr
+    ev_c = json.loads(proc_c.stdout)
+    assert "CONTEXT_SUPPLIED" in ev_c["limitations"]
+    gens_c = [e for e in read_log(log_c) if e["argv"][:1] == ["generate"]]
+    assert len(gens_c) == 1
+    assert "VOI_CONTEXT_MARKER_99" in gens_c[0]["argv"][1]
+
+    # 2. Direct VoI CB fast path where half 1 succeeds and half 2 fails -> exit 3 (failed), no false complete
+    ok_reply = {
+        "summary": "UNVERIFIED_HALF_SUMMARY",
+        "claims": [
+            {
+                "text": "timbre change",
+                "aspect": "timbre",
+                "scale": "event",
+                "loci": [{"clip": "A", "start": 1.0, "end": 2.0}],
+                "relation": "differs",
+                "basis": "audio",
+                "confidence": "high",
+            }
+        ],
+    }
+    env_f, _ = _env(
+        tmp_path,
+        FAKE_GEMINI_REPLY=_reply(tmp_path, ok_reply),
+        FAKE_GEMINI_FAIL_SWAPPED_SUBSTR="",
+    )
+    proc_f = _run(["compare", str(va), str(vb), "--counterbalance"], env_f)
+    assert proc_f.returncode == 3
+    ev_f = json.loads(proc_f.stdout)
+    assert ev_f["status"] == "failed"
+    assert "UNVERIFIED_HALF_SUMMARY" not in ev_f["summary"]
+    assert "MEASUREMENT_GUIDED_FOLLOW_UP" not in ev_f["limitations"]
+    assert any(lim.startswith("FOLLOW_UP_FAILED:") for lim in ev_f["limitations"])
+
+    # 3. Main CB succeeds, follow-up half 2 fails -> exit 0, half withheld, no LIM_FOLLOW_UP
+    (tmp_path / "fake-gemini.log").unlink(missing_ok=True)
+    env_fu, _ = _env(
+        tmp_path,
+        FAKE_GEMINI_REPLIES=_replies_env(tmp_path, [UNCHANGED_REPLY, UNCHANGED_REPLY, ok_reply]),
+        FAKE_GEMINI_FAIL_SWAPPED_SUBSTR="deterministic measurement shows",
+    )
+    proc_fu = _run(
+        ["compare", str(va), str(vb), "--counterbalance", "--probe-mode", "always", "--follow-up", "1"],
+        env_fu,
+    )
+    assert proc_fu.returncode == 0, proc_fu.stderr
+    ev_fu = json.loads(proc_fu.stdout)
+    assert ev_fu["status"] == "complete"
+    assert not [c for c in ev_fu["claims"] if c["id"].startswith(("f", "fk"))]
+    assert not [c for c in ev_fu["claims"] if c["origin"] == "model" and c["relation"] == "differs"]
+    assert "UNVERIFIED_HALF_SUMMARY" not in ev_fu["summary"]
+    assert "MEASUREMENT_GUIDED_FOLLOW_UP" not in ev_fu["limitations"]
+    assert any(lim.startswith("FOLLOW_UP_FAILED:") for lim in ev_fu["limitations"])
+
+
+def test_summary_screening_rejects_contradicted_and_ungrounded_leaks(tmp_path):
+    """Summary screening never leaks contradicted/ungrounded claims or empty main MUSHRA summaries."""
+    from agent_listening import evidence, tasks
+
+    c_contra = evidence.make_claim(
+        id="c0",
+        origin="model",
+        text="FAKE_CONTRADICTED",
+        aspect="dynamics",
+        scale="event",
+        loci=[evidence.Locus("A", 1.0, 2.0)],
+        relation="differs",
+        basis="audio",
+        confidence="high",
+        checks=[evidence.Check(evidence.DIFFERENCE_CHECK, "fail", "no diff")],
+    )
+    c_drop = evidence.make_claim(
+        id="k1",
+        origin="model",
+        text="DROPPED",
+        aspect="pitch",
+        scale="event",
+        loci=[evidence.Locus("A", 1.0, 2.0)],
+        relation="differs",
+        basis="audio",
+        confidence="high",
+        checks=[evidence.Check(evidence.ORDER_CHECK, "fail", "no match")],
+    )
+    assert (
+        tasks._select_cb_summary(
+            "LEAKED_CONTRADICTED_SUMMARY",
+            "LEAKED_2",
+            mushra_ok1=True,
+            mushra_ok2=True,
+            kept1=(c_contra,),
+            drop1=(),
+            kept2=(c_contra,),
+            drop2=(c_drop,),
+        )
+        is None
+    )
+
+    c_ungrounded = evidence.make_claim(
+        id="c1",
+        origin="model",
+        text="LEAKED_UNGROUNDED_TEXT",
+        aspect="timbre",
+        scale="event",
+        loci=[],
+        relation=None,
+        basis="audio",
+        confidence="low",
+        checks=[evidence.Check(evidence.LOCUS_CHECK, "fail", "no locus")],
+    )
+    fb = tasks._fallback_summary((c_ungrounded,), had_mushra_fail=False, had_order_intercept=True)
+    assert "LEAKED_UNGROUNDED_TEXT" not in fb
+    assert "order-consistency" in fb
+
+    # Non-CB --mushra with passing empty main summary falls back to trusted follow-up summary
+    import hashlib
+
+    from agent_listening import audio
+
+    a, b = _compare_pair(tmp_path, [(1.0, 2.5, 3.0)])
+    ia = audio.identify(a, "A", "before")
+    ib = audio.identify(b, "B", "after")
+    diff = audio.signal_difference(ia, ib)
+    first_reg = diff.result["regions"][0]
+    m_lo = max(0.0, float(first_reg["start"]) - 1.0)
+    m_hi = min(ia.format.duration_s, float(first_reg["start"]) + 9.0)
+    ref_main = (hashlib.sha256(f"{ia.sha256}:{m_lo:.2f}:{m_hi:.2f}".encode()).digest()[0] % 2) == 0
+    m_ref, m_anc = ("C1", "C2") if ref_main else ("C2", "C1")
+
+    uncovered0 = tasks._collect_uncovered_regions(diff, ())[0]
+    fu_lo = max(0.0, float(uncovered0["start"]) - 2.0)
+    fu_hi = min(ia.format.duration_s, float(uncovered0["end"]) + 2.0)
+    ref_fu = (hashlib.sha256(f"{ia.sha256}:{fu_lo:.2f}:{fu_hi:.2f}".encode()).digest()[0] % 2) == 0
+    f_ref, f_anc = ("C1", "C2") if ref_fu else ("C2", "C1")
+
+    empty_main = {"summary": "", "hidden_ref_label": m_ref, "hidden_anchor_label": m_anc, "claims": []}
+    good_fu = {
+        "summary": "TRUSTED_FOLLOWUP_SUMMARY",
+        "hidden_ref_label": f_ref,
+        "hidden_anchor_label": f_anc,
+        "claims": [
+            {
+                "text": "louder passage",
+                "aspect": "dynamics",
+                "scale": "event",
+                "loci": [{"clip": "A", "start": 1.0, "end": 2.5}],
+                "relation": "differs",
+                "basis": "audio",
+                "confidence": "high",
+            }
+        ],
+    }
+    env_m, _ = _env(tmp_path, FAKE_GEMINI_REPLIES=_replies_env(tmp_path, [empty_main, good_fu]))
+    proc_m = _run(
+        ["compare", str(a), str(b), "--mushra", "--probe-mode", "always", "--follow-up", "1"], env_m
+    )
+    assert proc_m.returncode == 0, proc_m.stderr
+    ev_m = json.loads(proc_m.stdout)
+    assert ev_m["summary"] == "TRUSTED_FOLLOWUP_SUMMARY"
+
+
+def test_compare_lagged_res_probe_maps_to_b_time_base(tmp_path):
+    """With non-zero lag_s, RES clips map timestamps into B's lagged time base and pass diff checks."""
+    t = np.arange(int(5.0 * SR)) / SR
+    rng = np.random.default_rng(19)
+    base = 0.15 * np.sin(2 * np.pi * 220 * t) + 0.10 * np.sin(2 * np.pi * 330 * t)
+    mod = base.copy()
+    lo, hi = int(2.0 * SR), int(3.0 * SR)
+    mod[lo:hi] = 0.18 * rng.standard_normal(hi - lo)
+    # Prepend 0.5 s of silence to B so B lags A by +0.5 s (edit is 2.0-3.0 in A, 2.5-3.5 in B)
+    b_lagged = np.concatenate([np.zeros(int(0.5 * SR)), mod])
+    pa, pb = _write_pair(tmp_path, np.stack([base, base], axis=1), np.stack([b_lagged, b_lagged], axis=1))
+    from agent_listening import audio
+
+    ia, ib = audio.identify(pa, "A", "before"), audio.identify(pb, "B", "after")
+    diff = audio.signal_difference(ia, ib)
+    lag = float(diff.result["lag_s"])
+    assert lag == pytest.approx(0.5, abs=0.05)
+    reg0 = diff.result["diagnoses"][0]
+    start_a = max(0.0, -lag, float(reg0["start"]) - 2.0)
+    # In RES (starting at start_a + lag in B), edit at [2.5, 3.5] in B is at [2.0 - start_a, 3.0 - start_a]
+    res_reply = {
+        "summary": "noise replaces tone in RES",
+        "claims": [
+            {
+                "text": "noise burst on RES",
+                "aspect": "timbre",
+                "scale": "event",
+                "loci": [{"clip": "RES", "start": 2.0 - start_a, "end": 3.0 - start_a}],
+                "relation": "differs",
+                "basis": "audio",
+                "confidence": "high",
+            }
+        ],
+    }
+    env_l, _ = _env(tmp_path, FAKE_GEMINI_REPLY=_reply(tmp_path, res_reply))
+    proc_l = _run(["compare", str(pa), str(pb)], env_l)
+    assert proc_l.returncode == 0, proc_l.stderr
+    ev_l = json.loads(proc_l.stdout)
+    pclaim = next(c for c in ev_l["claims"] if c["id"] == "p0_0")
+    assert pclaim["status"] == "consistent"
+    assert pclaim["loci"][0]["input"] == "B"
+    assert pclaim["loci"][0]["start"] == pytest.approx(2.5, abs=0.1)
+    assert pclaim["loci"][0]["end"] == pytest.approx(3.5, abs=0.1)

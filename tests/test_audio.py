@@ -719,3 +719,151 @@ def test_delta_debug_stems_bus_gain_fit_and_empty_error(tmp_path):
     assert dd.result["residual_bus_unexplained_db"] < -50.0
     with pytest.raises(audio.AudioError):
         audio.delta_debug_stems(ids["ma"], ids["mb"], [])
+
+
+@given(
+    f_left=st.floats(min_value=140.0, max_value=320.0),
+    seed_a=st.integers(min_value=0, max_value=200),
+    seed_b=st.integers(min_value=201, max_value=400),
+)
+@settings(max_examples=10, deadline=None, suppress_health_check=[HealthCheck.function_scoped_fixture])
+def test_adversarial_disjoint_stereo_phase_only_zero_fp(tmp_path, f_left, seed_a, seed_b):
+    """Adversarial property: frequency-disjoint stereo phase-only re-renders never trigger audible_change."""
+    t = np.arange(int(SR * 2.5)) / SR
+    # Place right channel on an irrational ratio (sqrt(2) * 3.1) above left so harmonics stay disjoint
+    f_right = f_left * 3.17
+
+    def render(seed: int) -> np.ndarray:
+        rng = np.random.default_rng(seed)
+        left = sum(
+            (0.18 / h) * np.sin(2 * np.pi * f_left * h * t + rng.uniform(0, 2 * np.pi)) for h in (1, 2)
+        )
+        right = sum(
+            (0.18 / h) * np.sin(2 * np.pi * f_right * h * t + rng.uniform(0, 2 * np.pi)) for h in (1, 2)
+        )
+        return np.stack([left, right], axis=1)
+
+    base = render(seed_a)
+    rephased = render(seed_b)
+    for variant in (
+        rephased,
+        np.stack([-base[:, 0], base[:, 1]], axis=1),
+        -base,
+    ):
+        res = _spectral(tmp_path, base, variant)
+        assert res["audible_change"] is False, res
+        assert res["diagnoses"] == [], res["diagnoses"]
+        assert res["spectral"]["regions"] == [], res["spectral"]
+        assert res["erb"]["regions"] == [], res["erb"]
+        assert res["stereo"]["regions"] == [], res["stereo"]
+
+
+def test_pitch_contour_half_second_boundary_notes():
+    """0.5 s boundary windows isolate opening/closing notes without smearing adjacent 0.5 s notes."""
+    sr = 24000
+    notes_hz = [440.0, 493.9, 523.3, 587.3, 587.3, 622.3, 622.3, 698.5]
+    segs = []
+    t_note = np.arange(int(0.5 * sr)) / sr
+    env = np.minimum(1.0, t_note / 0.01) * np.exp(-1.5 * t_note)
+    for hz in notes_hz:
+        segs.append(0.18 * env * (np.sin(2 * np.pi * hz * t_note) + 0.3 * np.sin(4 * np.pi * hz * t_note)))
+    melody = np.concatenate(segs)
+    t_all = np.arange(melody.size) / sr
+    drone = 0.10 * (np.sin(2 * np.pi * 110.0 * t_all) + 0.3 * np.sin(2 * np.pi * 220.0 * t_all))
+    arr = np.stack([melody + drone] * 2, axis=1)
+    pc = audio._profile_arrays(arr, sr, 0.0)["tuning_and_beating"]["pitch_contour"]
+    assert pc["start_hz"] == pytest.approx(440.0, abs=1.0)
+    assert pc["end_hz"] == pytest.approx(698.5, abs=1.0)
+    assert pc["drift_semitones"] == pytest.approx(8.0, abs=0.2)
+
+    # Constant boundary pitch yields +0.0 (never -0.0)
+    notes_const = [440.0, 523.3, 587.3, 440.0]
+    segs_c = [0.18 * env * np.sin(2 * np.pi * hz * t_note) for hz in notes_const]
+    arr_c = np.stack([np.concatenate(segs_c)] * 2, axis=1)
+    pc_c = audio._profile_arrays(arr_c, sr, 0.0)["tuning_and_beating"]["pitch_contour"]
+    assert pc_c["start_hz"] == pytest.approx(440.0, abs=1.0)
+    assert pc_c["end_hz"] == pytest.approx(440.0, abs=1.0)
+    assert pc_c["drift_semitones"] == 0.0
+    assert str(pc_c["drift_semitones"]) == "0.0"
+
+
+@given(
+    f_start=st.floats(min_value=240.0, max_value=900.0),
+    f_end=st.floats(min_value=240.0, max_value=900.0),
+    f_mid=st.floats(min_value=240.0, max_value=900.0),
+)
+@settings(max_examples=12, deadline=None)
+def test_adversarial_pitch_contour_boundary_accuracy(f_start, f_end, f_mid):
+    """Adversarial property: 0.5 s opening/closing windows recover exact boundary note pitches."""
+    sr = 24000
+    t_n = np.arange(int(0.5 * sr)) / sr
+    env = np.minimum(1.0, t_n / 0.01) * np.exp(-1.5 * t_n)
+    sig = np.concatenate([0.2 * env * np.sin(2 * np.pi * hz * t_n) for hz in (f_start, f_mid, f_mid, f_end)])
+    pc = audio._profile_arrays(np.stack([sig, sig], axis=1), sr, 0.0)["tuning_and_beating"]["pitch_contour"]
+    expected_drift = 12.0 * float(np.log2(f_end / f_start))
+    assert pc["start_hz"] == pytest.approx(f_start, abs=2.0)
+    assert pc["end_hz"] == pytest.approx(f_end, abs=2.0)
+    assert pc["drift_semitones"] == pytest.approx(expected_drift, abs=0.25)
+
+
+def test_pitch_contour_ignores_trailing_silence_and_nearnull_noise():
+    """Active-span boundary windows ignore trailing silence and never lock onto -100 dBFS noise."""
+    sr = 24000
+    t_n = np.arange(int(0.5 * sr)) / sr
+    env = np.minimum(1.0, t_n / 0.01) * np.exp(-1.5 * t_n)
+    active = np.concatenate([0.2 * env * np.sin(2 * np.pi * hz * t_n) for hz in (440.0, 523.3, 587.3, 698.5)])
+    padded = np.concatenate([np.zeros(int(0.2 * sr)), active, np.zeros(int(2.0 * sr))])
+    rng = np.random.default_rng(123)
+    nearnull = padded + rng.normal(0.0, 1e-5, padded.shape)
+
+    pc_clean = audio._profile_arrays(np.stack([padded, padded], axis=1), sr, 0.0)["tuning_and_beating"][
+        "pitch_contour"
+    ]
+    pc_nn = audio._profile_arrays(np.stack([nearnull, nearnull], axis=1), sr, 0.0)["tuning_and_beating"][
+        "pitch_contour"
+    ]
+    assert pc_clean["start_hz"] == pytest.approx(440.0, abs=1.5)
+    assert pc_clean["end_hz"] == pytest.approx(698.5, abs=1.5)
+    assert pc_clean["drift_semitones"] == pytest.approx(8.0, abs=0.2)
+    assert pc_nn == pc_clean
+
+    # Pure -100 dBFS noise must not report spurious boundary pitches
+    only_noise = rng.normal(0.0, 1e-5, (int(2.0 * sr), 2))
+    pc_noise = audio._profile_arrays(only_noise, sr, 0.0)["tuning_and_beating"]["pitch_contour"]
+    assert pc_noise == {"start_hz": None, "end_hz": None, "drift_semitones": None}
+
+
+def test_diagnostic_residual_aligns_positive_and_negative_lag(tmp_path):
+    """diagnostic_residual aligns both positive and negative lags and sets offset_s in B's time base."""
+    sr = 24000
+    rng = np.random.default_rng(77)
+    sig = 0.2 * rng.standard_normal(int(6.0 * sr))
+    a_arr = np.stack([sig, sig], axis=1)
+
+    # Positive lag (+2.0 s): B starts 2.0 s later, with an edit at t_A=2.5..3.5 (t_B=4.5..5.5)
+    b_pos = np.concatenate([np.zeros((int(2.0 * sr), 2)), a_arr], axis=0)
+    b_pos[int(4.5 * sr) : int(5.5 * sr)] *= 2.5
+    pa, pb_pos = tmp_path / "a.wav", tmp_path / "b_pos.wav"
+    sf.write(str(pa), a_arr, sr, subtype="PCM_24")
+    sf.write(str(pb_pos), b_pos, sr, subtype="PCM_24")
+    ia = audio.identify(pa, "A", "before")
+    ib_pos = audio.identify(pb_pos, "B", "after")
+    tr_pos, _ = audio.diagnostic_residual(ia, ib_pos, lag_s=2.0, span=(1.0, 5.0), cache_dir=tmp_path / "c1")
+    assert tr_pos.input == "B"
+    assert tr_pos.offset_s == pytest.approx(3.0, abs=1e-3)
+    res_pos, _ = sf.read(tr_pos.path)
+    # First 1.0 s of residual (t_A=1.0..2.0, t_B=3.0..4.0) is unedited -> ~0
+    assert float(np.max(np.abs(res_pos[: int(1.0 * sr)]))) < 1e-3
+    # Edit window (clip-local 1.5..2.5 s -> t_B=4.5..5.5 s) carries strong residual
+    assert float(np.max(np.abs(res_pos[int(1.6 * sr) : int(2.4 * sr)]))) > 0.3
+
+    # Negative lag (-2.0 s) where span[0] + lag < 0: jointly shifted so identical audio cancels to 0
+    b_neg = a_arr[int(2.0 * sr) :].copy()
+    pb_neg = tmp_path / "b_neg.wav"
+    sf.write(str(pb_neg), b_neg, sr, subtype="PCM_24")
+    ib_neg = audio.identify(pb_neg, "B", "after")
+    tr_neg, _ = audio.diagnostic_residual(ia, ib_neg, lag_s=-2.0, span=(0.5, 5.0), cache_dir=tmp_path / "c2")
+    assert tr_neg.offset_s == pytest.approx(0.0, abs=1e-3)
+    assert tr_neg.duration_s == pytest.approx(3.0, abs=1e-2)
+    res_neg, _ = sf.read(tr_neg.path)
+    assert float(np.max(np.abs(res_neg))) < 1e-4

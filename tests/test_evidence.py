@@ -1271,3 +1271,90 @@ def test_adversarial_stl_monotonicity_and_sign(samples, threshold, upper):
         assert r2["robustness"] >= r1["robustness"] - 1e-3
     else:
         assert r2["robustness"] <= r1["robustness"] + 1e-3
+
+
+def test_clip_info_time_scale_and_per_clip_bounds():
+    """ClipInfo validates finite positive time_scale, checks per-clip bounds, and scales loci back."""
+    for bad_scale in (0.0, -0.5, float("inf"), float("-inf"), float("nan"), True, False):
+        with pytest.raises(ContractError, match="finite and positive"):
+            ClipInfo("SLOW_A", "A", 1.0, 6.0, 10.0, time_scale=bad_scale)
+
+    clips = {
+        "A": ClipInfo("A", "A", 2.0, 3.0, 10.0, time_scale=1.0),
+        "SLOW_A": ClipInfo("SLOW_A", "A", 2.0, 6.0, 10.0, time_scale=0.5),
+    }
+    # Non-finite locus timestamps are rejected with a diagnostic problem
+    bad_claims, bad_problems = evidence.claims_from_model(
+        _payload(
+            [
+                _good_claim(
+                    loci=[
+                        {"clip": "SLOW_A", "start": float("inf"), "end": 1.0},
+                        {"clip": "SLOW_A", "start": 0.0, "end": float("nan")},
+                    ]
+                )
+            ]
+        ),
+        clips,
+    )
+    assert bad_claims[0].loci == ()
+    assert bad_claims[0].status == "ungrounded"
+    assert len(bad_problems) == 2
+    assert all("non-finite times" in p for p in bad_problems)
+    # Locus on SLOW_A within SLOW_A bounds (even past A's 3.0 s) passes and maps by 0.5x
+    claims, problems = evidence.claims_from_model(
+        _payload(
+            [
+                _good_claim(loci=[{"clip": "SLOW_A", "start": 2.0, "end": 4.0}]),
+                _good_claim(loci=[{"clip": "SLOW_A", "start": 4.0, "end": 5.5}]),
+                _good_claim(loci=[{"clip": "SLOW_A", "start": 0.0, "end": 6.6}]),
+                _good_claim(loci=[{"clip": "A", "start": 0.0, "end": 4.0}]),
+            ]
+        ),
+        clips,
+    )
+    assert problems == ()
+    assert claims[0].checks[0].result == "pass"
+    assert claims[0].loci == (Locus("A", 3.0, 4.0),)
+    assert claims[1].checks[0].result == "pass"
+    assert claims[1].loci == (Locus("A", 4.0, 4.75),)
+    # Exceeds SLOW_A duration + tolerance -> fail
+    assert claims[2].checks[0].result == "fail"
+    assert claims[2].status == "ungrounded"
+    # Exceeds A's duration + tolerance (must not borrow SLOW_A's longer duration) -> fail
+    assert claims[3].checks[0].result == "fail"
+    assert claims[3].status == "ungrounded"
+
+    # Implicit whole-clip work locus on a time-scaled first clip scales back to original span
+    work_claims, _ = evidence.claims_from_model(
+        _payload([_good_claim(scale="work", loci=[])]),
+        {"SLOW_A": clips["SLOW_A"]},
+    )
+    assert work_claims[0].checks[0].result == "pass"
+    assert work_claims[0].loci == (Locus("A", 2.0, 5.0),)
+
+
+@given(
+    offset_s=st.floats(min_value=0.0, max_value=30.0, allow_nan=False, allow_infinity=False),
+    orig_dur=st.floats(min_value=1.0, max_value=10.0, allow_nan=False, allow_infinity=False),
+    rate=st.floats(min_value=0.25, max_value=2.0, allow_nan=False, allow_infinity=False),
+    frac_s=st.floats(min_value=0.0, max_value=0.8, allow_nan=False, allow_infinity=False),
+    frac_len=st.floats(min_value=0.0, max_value=0.2, allow_nan=False, allow_infinity=False),
+)
+def test_adversarial_time_scale_locus_mapping(offset_s, orig_dur, rate, frac_s, frac_len):
+    """Adversarial property: valid loci on any time-scaled clip map accurately into original span."""
+    clip_dur = orig_dur / rate
+    s = frac_s * clip_dur
+    e = min(clip_dur, (frac_s + frac_len) * clip_dur)
+    clip = ClipInfo("SLOW_B", "B", offset_s, clip_dur, offset_s + orig_dur, time_scale=rate)
+    claims, probs = evidence.claims_from_model(
+        _payload([_good_claim(loci=[{"clip": "SLOW_B", "start": s, "end": e}])]),
+        {"SLOW_B": clip},
+    )
+    assert probs == ()
+    assert claims[0].checks[0].result == "pass"
+    loc = claims[0].loci[0]
+    assert loc.input == "B"
+    assert loc.start == pytest.approx(offset_s + s * rate, abs=1e-9)
+    assert loc.end == pytest.approx(offset_s + e * rate, abs=1e-9)
+    assert offset_s - 1e-9 <= loc.start <= loc.end <= offset_s + orig_dur + 1e-9
