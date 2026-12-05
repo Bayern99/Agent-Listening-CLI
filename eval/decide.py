@@ -126,6 +126,11 @@ def decision(reply: dict | None, scenario: dict) -> str | None:
     return None
 
 
+_CALLER_RETRYABLE = ("rate_limit_error", "server_error", "connection_error")
+_CALLER_MAX_ATTEMPTS = 3
+_CALLER_BACKOFF_S = (5.0, 15.0)
+
+
 def ask_caller(caller_api: str, text: str, response_schema: dict) -> tuple[dict | None, dict]:
     body = {
         "generation_config": {"thinking_level": CALLER["thinking_level"]},
@@ -133,9 +138,27 @@ def ask_caller(caller_api: str, text: str, response_schema: dict) -> tuple[dict 
     }
     argv = [caller_api, "generate", text, "-m", CALLER["model"], "--system", CALLER["system"]]
     argv += ["--body", "@-", "--stream=false", "-o", "json", "--agent-mode"]
-    proc = subprocess.run(
-        argv, input=json.dumps(body), capture_output=True, text=True, timeout=900, check=False
-    )
+    payload_str = json.dumps(body)
+    proc: subprocess.CompletedProcess[str] | None = None
+    for attempt in range(1, _CALLER_MAX_ATTEMPTS + 1):
+        proc = subprocess.run(
+            argv, input=payload_str, capture_output=True, text=True, timeout=900, check=False
+        )
+        if proc.returncode == 0:
+            break
+        err_type = ""
+        status_code = 0
+        try:
+            err_body = json.loads(proc.stderr.strip())
+            err_type = str(err_body.get("error_type") or "")
+            status_code = int(err_body.get("status_code") or 0)
+        except (json.JSONDecodeError, ValueError, TypeError):
+            pass
+        if err_type in _CALLER_RETRYABLE and status_code != 402 and attempt < _CALLER_MAX_ATTEMPTS:
+            time.sleep(_CALLER_BACKOFF_S[min(attempt - 1, len(_CALLER_BACKOFF_S) - 1)])
+            continue
+        break
+    assert proc is not None
     usage: dict = {}
     try:
         interaction = json.loads(proc.stdout)

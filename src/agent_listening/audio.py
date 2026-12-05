@@ -280,9 +280,11 @@ def _estimate_lag(
     max_lag = int(max_lag_s * sr / factor)
     if a_dec.size <= max_lag or b_dec.size <= max_lag or a_dec.size == 0:
         return 0, "low"
-    corr = _xcorr(a_dec - a_dec.mean(), b_dec - b_dec.mean())
+    a0 = a_dec - a_dec.mean()
+    b0 = b_dec - b_dec.mean()
+    corr = _xcorr(a0, b0)
     window = np.concatenate([corr[corr.size - max_lag :], corr[: max_lag + 1]])
-    norm = float(np.sqrt(np.sum(a_dec**2) * np.sum(b_dec**2)))
+    norm = float(np.sqrt(np.sum(a0**2) * np.sum(b0**2)))
     if norm <= 0:
         return 0, "low"
     peak_idx = int(np.argmax(np.abs(window))) - max_lag
@@ -294,8 +296,24 @@ def _estimate_lag(
     span = 4 * factor
     win_s = 2.0
     env_step = max(1, sr // 100)
-    coarse_env = _decimate(np.abs(a_dec), max(1, env_step // factor))
-    anchor = int(np.argmax(coarse_env) * max(1, env_step // factor) * factor)
+    dec_env_step = max(1, env_step // factor)
+    coarse_env_a = _decimate(np.abs(a0), dec_env_step)
+    coarse_env_b = _decimate(np.abs(b0), dec_env_step)
+    env_shift = round(coarse / max(1, dec_env_step * factor))
+    if env_shift >= 0:
+        ov_len = min(coarse_env_a.size, max(0, coarse_env_b.size - env_shift))
+        joint_env = (
+            coarse_env_a[:ov_len] + coarse_env_b[env_shift : env_shift + ov_len] if ov_len else coarse_env_a
+        )
+        anchor_idx = int(np.argmax(joint_env)) if joint_env.size else 0
+    else:
+        shift_a = -env_shift
+        ov_len = min(max(0, coarse_env_a.size - shift_a), coarse_env_b.size)
+        joint_env = (
+            coarse_env_a[shift_a : shift_a + ov_len] + coarse_env_b[:ov_len] if ov_len else coarse_env_a
+        )
+        anchor_idx = shift_a + (int(np.argmax(joint_env)) if joint_env.size else 0)
+    anchor = int(anchor_idx * dec_env_step * factor)
     start = max(0, min(anchor - int(win_s * sr / 2), head - int(win_s * sr)))
     n = int(win_s * sr)
     a_seg = _mono(a_path, start, n)
@@ -303,8 +321,10 @@ def _estimate_lag(
     if b_lo < 0 or b_lo + n + 2 * span > b_frames or a_seg.size == 0:
         return coarse, "high"
     b_seg = _mono(b_path, b_lo, n + 2 * span)
-    corr2 = _xcorr(b_seg - b_seg.mean(), a_seg - a_seg.mean())[: 2 * span + 1]
-    norm2 = float(np.sqrt(np.sum(a_seg**2) * np.sum(b_seg**2)))
+    a_seg0 = a_seg - a_seg.mean()
+    b_seg0 = b_seg - b_seg.mean()
+    corr2 = _xcorr(b_seg0, a_seg0)[: 2 * span + 1]
+    norm2 = float(np.sqrt(np.sum(a_seg0**2) * np.sum(b_seg0**2)))
     if norm2 <= 0 or corr2.size == 0:
         return coarse, "high"
     j = int(np.argmax(np.abs(corr2)))
@@ -439,20 +459,27 @@ def _spectral_and_erb_distances(
             continue
         fa = np.lib.stride_tricks.sliding_window_view(a, win)[::hop][:count]
         fb = np.lib.stride_tricks.sliding_window_view(b, win)[::hop][:count]
-        rms_a = np.sqrt(np.mean(fa**2, axis=1))
-        rms_b = np.sqrt(np.mean(fb**2, axis=1))
+        fa_ac = fa - fa.mean(axis=1, keepdims=True)
+        fb_ac = fb - fb.mean(axis=1, keepdims=True)
+        rms_a = np.sqrt(np.mean(fa_ac**2, axis=1))
+        rms_b = np.sqrt(np.mean(fb_ac**2, axis=1))
         active = (rms_a >= silence_rms) | (rms_b >= silence_rms)
         if not np.any(active):
             continue
-        pa = np.abs(np.fft.rfft(fa[active] * hann, axis=1)) ** 2
-        pb = np.abs(np.fft.rfft(fb[active] * hann, axis=1)) ** 2
+        pa = np.abs(np.fft.rfft(fa_ac[active] * hann, axis=1)) ** 2
+        pb = np.abs(np.fft.rfft(fb_ac[active] * hann, axis=1)) ** 2
         zeros_col = np.zeros((pa.shape[0], 1))
         cum_a = np.hstack([zeros_col, np.cumsum(pa, axis=1)])
         cum_b = np.hstack([zeros_col, np.cumsum(pb, axis=1)])
-        level_a = 10.0 * np.log10(np.maximum(cum_a[:, edge_bins[1:]] - cum_a[:, edge_bins[:-1]], 1e-30))
-        level_b = 10.0 * np.log10(np.maximum(cum_b[:, edge_bins[1:]] - cum_b[:, edge_bins[:-1]], 1e-30))
+        level_a = 10.0 * np.log10(
+            np.maximum((cum_a[:, edge_bins[1:]] - cum_a[:, edge_bins[:-1]]) * cal, 1e-30)
+        )
+        level_b = 10.0 * np.log10(
+            np.maximum((cum_b[:, edge_bins[1:]] - cum_b[:, edge_bins[:-1]]) * cal, 1e-30)
+        )
         top = np.maximum(level_a.max(axis=1, keepdims=True), level_b.max(axis=1, keepdims=True))
-        considered = np.maximum(level_a, level_b) > (top - _SPECTRAL_DYNAMIC_DB)
+        band_max = np.maximum(level_a, level_b)
+        considered = (band_max > (top - _SPECTRAL_DYNAMIC_DB)) & (band_max > _ERB_QUIET_DBFS)
         deltas = np.minimum(np.abs(level_a - level_b), _SPECTRAL_CAP_DB)
         counts_c = np.maximum(considered.sum(axis=1), 1)
         spec_d = np.where(considered.sum(axis=1) > 0, (deltas * considered).sum(axis=1) / counts_c, 0.0)
@@ -545,9 +572,12 @@ def _spectral_and_erb_results(
     if n_win > 0:
         step = max(1, (n_win + 399) // 400)
         for i in range(0, n_win, step):
+            hi = min(n_win, i + step)
             w_s = round(offset_s + i * _SPECTRAL_HOP_S, 3)
-            w_e = round(offset_s + i * _SPECTRAL_HOP_S + _SPECTRAL_WINDOW_S, 3)
-            series.append((w_s, w_e, round(float(distance[i]), 2), round(float(erb_margin[i]), 2)))
+            w_e = round(offset_s + (hi - 1) * _SPECTRAL_HOP_S + _SPECTRAL_WINDOW_S, 3)
+            max_d = float(distance[i:hi].max())
+            max_e = float(erb_margin[i:hi].max())
+            series.append((w_s, w_e, round(max_d, 2), round(max_e, 2)))
     return spectral, erb, series
 
 
@@ -665,7 +695,7 @@ def _dtw_banded(feat_a: npt.NDArray[Any], feat_b: npt.NDArray[Any], band: int) -
             if c0 <= c1 and c0 <= c2:
                 dp[i, j] = cost[i - 1, j - 1] + c0
                 ptr[i, j] = 0
-            elif c1 <= c2:
+            elif c1 < c2 or (c1 == c2 and abs((i - 1) - j) <= abs(i - (j - 1))):
                 dp[i, j] = cost[i - 1, j - 1] + c1
                 ptr[i, j] = 1
             else:
@@ -793,33 +823,54 @@ def _diagnose_arrays(
             "summary": f"Brief acoustic difference ({end_s - start_s:.2f} s).",
             "metrics": {},
         }
-    a2 = a_arr[:n]
-    b2 = b_arr[:n]
+    a2 = np.nan_to_num(a_arr[:n], nan=0.0, posinf=0.0, neginf=0.0)
+    b2 = np.nan_to_num(b_arr[:n], nan=0.0, posinf=0.0, neginf=0.0)
     sa = a2.mean(axis=1)
     sb = b2.mean(axis=1)
+    sa = sa - float(sa.mean())
+    sb = sb - float(sb.mean())
     sd = sb - sa
 
-    # Stereo deltas over the span
+    # Stereo deltas & incoherent total-power conservation over the span
     ild_diff = 0.0
     ms_diff = 0.0
     corr_diff = 0.0
+    total_stereo_rms_db = 0.0
+    stereo_spec_l1 = 1.0
     if a2.shape[1] >= 2 and b2.shape[1] >= 2:
-        ea_l, ea_r = float(np.mean(a2[:, 0] ** 2)), float(np.mean(a2[:, 1] ** 2))
-        eb_l, eb_r = float(np.mean(b2[:, 0] ** 2)), float(np.mean(b2[:, 1] ** 2))
+        la2 = a2[:, 0] - float(a2[:, 0].mean())
+        ra2 = a2[:, 1] - float(a2[:, 1].mean())
+        lb2 = b2[:, 0] - float(b2[:, 0].mean())
+        rb2 = b2[:, 1] - float(b2[:, 1].mean())
+        ea_l, ea_r = float(np.mean(la2**2)), float(np.mean(ra2**2))
+        eb_l, eb_r = float(np.mean(lb2**2)), float(np.mean(rb2**2))
+        total_stereo_rms_db = 10.0 * float(np.log10(max(eb_l + eb_r, 1e-12) / max(ea_l + ea_r, 1e-12)))
         ild_a = 10.0 * np.log10(max(ea_l, 1e-12) / max(ea_r, 1e-12))
         ild_b = 10.0 * np.log10(max(eb_l, 1e-12) / max(eb_r, 1e-12))
         ild_diff = abs(float(ild_b - ild_a))
-        ma_s, sa_s = (a2[:, 0] + a2[:, 1]) * 0.5, (a2[:, 0] - a2[:, 1]) * 0.5
-        mb_s, sb_s = (b2[:, 0] + b2[:, 1]) * 0.5, (b2[:, 0] - b2[:, 1]) * 0.5
+        ma_s, sa_s = (la2 + ra2) * 0.5, (la2 - ra2) * 0.5
+        mb_s, sb_s = (lb2 + rb2) * 0.5, (lb2 - rb2) * 0.5
         s_floor = 10.0 ** (_SPECTRAL_SILENCE_DBFS / 10.0)
         ea_sd, eb_sd = float(np.mean(sa_s**2)), float(np.mean(sb_s**2))
         if max(ea_sd, eb_sd) > s_floor:
             ms_a = 10.0 * np.log10(max(ea_sd, s_floor) / max(float(np.mean(ma_s**2)), 1e-12))
             ms_b = 10.0 * np.log10(max(eb_sd, s_floor) / max(float(np.mean(mb_s**2)), 1e-12))
             ms_diff = abs(float(ms_b - ms_a))
-        ca = float(np.mean(a2[:, 0] * a2[:, 1])) / max(float(np.sqrt(ea_l * ea_r)), 1e-12)
-        cb = float(np.mean(b2[:, 0] * b2[:, 1])) / max(float(np.sqrt(eb_l * eb_r)), 1e-12)
+        ca = float(np.mean(la2 * ra2)) / max(float(np.sqrt(ea_l * ea_r)), 1e-12)
+        cb = float(np.mean(lb2 * rb2)) / max(float(np.sqrt(eb_l * eb_r)), 1e-12)
         corr_diff = abs(cb - ca)
+        if ild_diff >= _STEREO_ILD_JND_DB or ms_diff >= _STEREO_MS_JND_DB or corr_diff >= _STEREO_CORR_JND:
+            nfft_st = min(4096, 1 << max(8, n.bit_length() - 1))
+            hop_st = max(256, nfft_st // 2)
+            p_st_a = (_stft_mag(la2, nfft_st, hop_st) ** 2 + _stft_mag(ra2, nfft_st, hop_st) ** 2).mean(
+                axis=0
+            )
+            p_st_b = (_stft_mag(lb2, nfft_st, hop_st) ** 2 + _stft_mag(rb2, nfft_st, hop_st) ** 2).mean(
+                axis=0
+            )
+            stereo_spec_l1 = float(
+                np.sum(np.abs(p_st_b - p_st_a)) / max(float(np.sum(p_st_a + p_st_b)), 1e-30)
+            )
 
     # 1. Fine-time STFT (20ms win / 10ms hop) for articulation, attack, HPSS
     nfft_t = min(1024, 1 << max(6, (n // 2).bit_length() - 1))
@@ -945,7 +996,31 @@ def _diagnose_arrays(
     dtw_mean_ms = dtw_mean_f * dtw_hop_s * 1000.0
     dtw_max_ms = dtw_p90_f * dtw_hop_s * 1000.0
 
-    # 4. Narrowband resonance & 1/3-octave spectral delta flatness
+    # 4. Narrowband resonance, phase-invariant magnitude-diff stationarity, & 1/3-octave flatness
+    mask60_f = freqs_f >= 60.0
+    dm_f = np.abs(mb_f - ma_f)
+    psd_dm = np.where(mask60_f, (dm_f**2).mean(axis=0), 0.0)
+    f_pk_mag = float(freqs_f[int(np.argmax(psd_dm))]) if psd_dm.size else 0.0
+    tot_dm = max(float(psd_dm.sum()), 1e-30)
+    mag_nb_conc = (
+        float(
+            psd_dm[(freqs_f >= f_pk_mag * 2.0 ** (-0.25)) & (freqs_f <= f_pk_mag * 2.0**0.25)].sum() / tot_dm
+        )
+        if f_pk_mag > 0
+        else 0.0
+    )
+    fe_dm = (dm_f[:, mask60_f] ** 2).sum(axis=1)
+    act_dm = (
+        fe_dm > max(float(np.percentile(fe_dm, 90)) * 0.1, 1e-20) if fe_dm.size else np.zeros(0, dtype=bool)
+    )
+    if int(np.sum(act_dm)) >= 3:
+        f60_f = freqs_f[mask60_f]
+        pks_dm = f60_f[np.argmax(dm_f[act_dm][:, mask60_f], axis=1)]
+        q25_m, q75_m = np.percentile(pks_dm, [25, 75])
+        mag_peak_iqr_oct = float(np.log2(max(float(q75_m), 1.0) / max(float(q25_m), 1.0)))
+    else:
+        mag_peak_iqr_oct = 0.0
+
     f_res_max = min(12000.0, sr / 2.0)
     nb_res_frac, res_nb_conc, peak_ddb, peak_hz, nb_ratio = 0.0, 0.0, 0.0, res_centroid_hz, 0.0
     dl_mean, dl_std, n_changed_bands, hi_lo_tilt_db, min_edge_ddb = 0.0, 0.0, 0, 0.0, 0.0
@@ -1019,9 +1094,25 @@ def _diagnose_arrays(
     summary = f"Acoustic change detected ({start_s:.2f}-{end_s:.2f} s)."
 
     mono_small = erb_margin_db < _ERB_MARGIN_THRESHOLD_DB and abs(peak_ddb) < 1.5 and abs(rms_db) < 1.0
-    if mono_small and (
+    stereo_energy_conserved = abs(total_stereo_rms_db) < 1.2 and stereo_spec_l1 < 0.15
+    stereo_changed = (
         ild_diff >= _STEREO_ILD_JND_DB or ms_diff >= _STEREO_MS_JND_DB or corr_diff >= _STEREO_CORR_JND
-    ):
+    )
+    is_stationary_narrowband = (
+        mag_nb_conc >= 0.72
+        and mag_peak_iqr_oct <= 0.18
+        and abs(rms_db) < 2.0
+        and not (sym_g < 0.03 and abs(rms_db) >= 1.0)
+    )
+    is_mix_resonance = (
+        nb_res_frac >= 0.50
+        and abs(peak_ddb) >= 2.0
+        and nb_ratio >= 8.0
+        and mag_peak_iqr_oct <= 0.22
+        and abs(rms_db) < 2.5
+    )
+
+    if (mono_small or stereo_energy_conserved) and stereo_changed:
         aspect, change_kind, confidence, voi = "space", "stereo", "high", False
         summary = (
             f"Stereo image shift ({start_s:.2f}-{end_s:.2f} s): L/R balance changed by "
@@ -1047,16 +1138,15 @@ def _diagnose_arrays(
         )
     elif (
         dipole < 0.60
-        and nb_res_frac >= 0.50
-        and abs(peak_ddb) >= 2.0
-        and nb_ratio >= 8.0
-        and (gap_frac < 0.28 or (nb_res_frac >= 0.75 and sym_g > 0.22))
+        and (is_stationary_narrowband or is_mix_resonance)
+        and (gap_frac < 0.28 or (max(nb_res_frac, mag_nb_conc) >= 0.75 and sym_g > 0.12))
         and not (onset_res_ratio >= 2.4 and abs(rise_diff_db) >= 1.8)
     ):
         aspect, change_kind, confidence, voi = "timbre", "resonance", "high", False
-        direction = "boost" if peak_ddb > 0 else "cut"
+        res_hz_out = f_pk_mag if (is_stationary_narrowband and f_pk_mag > 0) else peak_hz
+        direction = "boost" if (peak_ddb >= 0 if abs(peak_ddb) >= 0.5 else rms_db >= 0) else "cut"
         summary = (
-            f"Narrowband spectral resonance {direction} ({peak_ddb:+.1f} dB near {peak_hz:.0f} Hz) "
+            f"Narrowband spectral resonance {direction} ({peak_ddb:+.1f} dB near {res_hz_out:.0f} Hz) "
             f"({start_s:.2f}-{end_s:.2f} s)."
         )
     elif (gap_frac >= 0.25 and burst >= 15.0 and sym_g <= 0.25 and dipole < 0.45) or (
@@ -1069,9 +1159,9 @@ def _diagnose_arrays(
             f"({start_s:.2f}-{end_s:.2f} s)."
         )
     elif (
-        (onset_res_ratio >= 2.2 and abs(rise_diff_db) >= 1.5 and g_hat > 0.15)
+        (onset_res_ratio >= 2.2 and abs(rise_diff_db) >= 1.5 and g_hat > 0.0 and sym_g > 0.15)
         or (hpss_transient_shift >= 2.5 and onset_res_ratio >= 1.8 and abs(rise_diff_db) >= 1.2)
-        or (onset_res_ratio >= 4.0 and gap_frac >= 0.40 and g_hat > 0.10)
+        or (onset_res_ratio >= 4.0 and gap_frac >= 0.40 and g_hat > 0.0 and sym_g > 0.10)
     ):
         aspect, change_kind, confidence, voi = "articulation", "attack", "high", False
         direction = "softer / slower attack" if rise_diff_db < 0 else "sharper / faster attack"
@@ -1087,7 +1177,10 @@ def _diagnose_arrays(
             f"({start_s:.2f}-{end_s:.2f} s)."
         )
     elif dipole < 0.45:
-        if sym_g <= 0.18 and gap_frac < 0.25:
+        narrow_tiny = abs(rms_db) < 0.8 and (
+            (mag_nb_conc >= 0.65 and mag_peak_iqr_oct <= 0.20) or nb_ratio >= 15.0
+        )
+        if sym_g <= 0.18 and gap_frac < 0.25 and not narrow_tiny:
             aspect = "texture"
             change_kind = "mute" if rms_db < 0 else "entry"
             confidence, voi = "high", False
@@ -1095,7 +1188,7 @@ def _diagnose_arrays(
             summary = (
                 f"Voice {action} in the {voice_reg} ({start_s:.2f}-{end_s:.2f} s, RMS {rms_db:+.1f} dB)."
             )
-        elif 0.18 < sym_g <= 0.85 and g_hat > 0.0 and n_changed_bands >= 3:
+        elif 0.18 < sym_g <= 0.85 and g_hat > 0.0 and (n_changed_bands >= 3 or abs(rms_db) >= 2.0):
             if hi_lo_tilt_db >= 12.0 and min_edge_ddb <= 1.5 and abs(rms_db) < 1.5:
                 aspect, change_kind, confidence, voi = "timbre", "timbre-filter", "high", False
                 summary = (
@@ -1141,8 +1234,10 @@ def _diagnose_arrays(
             "dipole": round(dipole, 3),
             "nb_res_frac": round(nb_res_frac, 3),
             "res_nb_conc": round(res_nb_conc, 3),
+            "mag_nb_conc": round(mag_nb_conc, 3),
+            "mag_peak_iqr_oct": round(mag_peak_iqr_oct, 3),
             "peak_ddb": round(peak_ddb, 1),
-            "peak_hz": round(peak_hz, 1),
+            "peak_hz": round(f_pk_mag if (is_stationary_narrowband and f_pk_mag > 0) else peak_hz, 1),
             "nb_ratio": round(nb_ratio, 1),
             "gap_frac": round(gap_frac, 3),
             "burst": round(burst, 1),
@@ -2201,10 +2296,65 @@ def monitor_protect_stl(
 ) -> Measurement:
     """Quantitative STL monitoring of brief.protect loci (G_[start,end])."""
     results: list[dict[str, Any]] = []
-    if before is not None and diff_measurement is not None and diff_measurement.result.get("available"):
-        raw_series = diff_measurement.result.get("stl_series") or []
-        spec_windows = [(float(r[0]), float(r[1]), float(r[2])) for r in raw_series]
-        erb_windows = [(float(r[0]), float(r[1]), float(r[3])) for r in raw_series]
+    if before is not None and before.pcm_sha256 == subject.pcm_sha256:
+        zero_rho = round(min(spectral_threshold_db, erb_threshold_db), 3)
+        for prot in protections:
+            if not prot.loci:
+                results.append(
+                    {
+                        "id": prot.id,
+                        "mode": "compare-change",
+                        "loci_monitored": 0,
+                        "satisfied": None,
+                        "robustness_db": None,
+                        "note": "no time loci specified in brief",
+                    }
+                )
+                continue
+            id_reports = [
+                {
+                    "start": loc.start,
+                    "end": loc.end,
+                    "voice": loc.voice,
+                    "satisfied": True,
+                    "robustness_db": zero_rho,
+                    "spectral_stl": {
+                        "satisfied": True,
+                        "robustness": round(spectral_threshold_db, 3),
+                        "worst_t": loc.start,
+                        "worst_value": 0.0,
+                        "samples": 1,
+                    },
+                    "erb_stl": {
+                        "satisfied": True,
+                        "robustness": round(erb_threshold_db, 3),
+                        "worst_t": loc.start,
+                        "worst_value": 0.0,
+                        "samples": 1,
+                    },
+                }
+                for loc in prot.loci
+            ]
+            results.append(
+                {
+                    "id": prot.id,
+                    "mode": "compare-change",
+                    "loci_monitored": len(id_reports),
+                    "satisfied": True,
+                    "robustness_db": zero_rho,
+                    "loci": id_reports,
+                }
+            )
+    elif (
+        before is not None
+        and diff_measurement is not None
+        and diff_measurement.result.get("available")
+        and before.format.sample_rate == subject.format.sample_rate
+    ):
+        sr = before.format.sample_rate
+        lag_frames = round(float(diff_measurement.result.get("lag_s", 0.0)) * sr)
+        a_base, b_base = (0, lag_frames) if lag_frames >= 0 else (-lag_frames, 0)
+        ov_frames = min(before.format.frames - a_base, subject.format.frames - b_base)
         for prot in protections:
             if not prot.loci:
                 results.append(
@@ -2220,30 +2370,54 @@ def monitor_protect_stl(
                 continue
             locus_reports: list[dict[str, Any]] = []
             for loc in prot.loci:
+                pad_f = int(_SPECTRAL_WINDOW_S * sr)
+                rel_lo = max(0, round(loc.start * sr) - a_base - pad_f)
+                rel_hi = min(ov_frames, round(loc.end * sr) - a_base + pad_f)
+                span_f = max(0, rel_hi - rel_lo)
+                spec_windows: list[tuple[float, float, float]] = []
+                erb_windows: list[tuple[float, float, float]] = []
+                if span_f >= max(16, int(_SPECTRAL_WINDOW_S * sr)):
+                    dist_l, erb_l, _alive_l, _ = _spectral_and_erb_distances(
+                        Path(before.path), Path(subject.path), a_base + rel_lo, b_base + rel_lo, span_f, sr
+                    )
+                    off_l = (a_base + rel_lo) / sr
+                    for wi in range(int(dist_l.size)):
+                        ws = off_l + wi * _SPECTRAL_HOP_S
+                        we = ws + _SPECTRAL_WINDOW_S
+                        spec_windows.append((ws, we, float(dist_l[wi])))
+                        erb_windows.append((ws, we, float(erb_l[wi])))
                 s_stl = stl_robustness(
                     spec_windows, loc.start, loc.end, spectral_threshold_db, upper_bound=True
                 )
                 e_stl = stl_robustness(erb_windows, loc.start, loc.end, erb_threshold_db, upper_bound=True)
-                worst_rho = min(float(s_stl["robustness"]), float(e_stl["robustness"]))
+                s_rho, e_rho = s_stl["robustness"], e_stl["robustness"]
+                worst_rho = (
+                    round(min(float(s_rho), float(e_rho)), 3)
+                    if (s_rho is not None and e_rho is not None)
+                    else None
+                )
                 locus_reports.append(
                     {
                         "start": loc.start,
                         "end": loc.end,
                         "voice": loc.voice,
                         "satisfied": bool(s_stl["satisfied"] and e_stl["satisfied"]),
-                        "robustness_db": round(worst_rho, 3),
+                        "robustness_db": worst_rho,
                         "spectral_stl": s_stl,
                         "erb_stl": e_stl,
                     }
                 )
-            overall_rho = min(float(lr["robustness_db"]) for lr in locus_reports)
+            numeric_rhos = [
+                float(lr["robustness_db"]) for lr in locus_reports if lr["robustness_db"] is not None
+            ]
+            overall_rho = round(min(numeric_rhos), 3) if numeric_rhos else None
             results.append(
                 {
                     "id": prot.id,
                     "mode": "compare-change",
                     "loci_monitored": len(locus_reports),
                     "satisfied": all(bool(lr["satisfied"]) for lr in locus_reports),
-                    "robustness_db": round(overall_rho, 3),
+                    "robustness_db": overall_rho,
                     "loci": locus_reports,
                 }
             )
@@ -2292,18 +2466,19 @@ def monitor_protect_stl(
                         "end": loc.end,
                         "voice": loc.voice,
                         "satisfied": bool(c_stl["satisfied"]),
-                        "robustness_db": float(c_stl["robustness"]),
+                        "robustness_db": c_stl["robustness"],
                         "continuity_stl": c_stl,
                     }
                 )
-            overall_rho = min(float(lr["robustness_db"]) for lr in cont_reports)
+            numeric_c = [float(lr["robustness_db"]) for lr in cont_reports if lr["robustness_db"] is not None]
+            overall_c = round(min(numeric_c), 3) if numeric_c else None
             results.append(
                 {
                     "id": prot.id,
                     "mode": "subject-continuity",
                     "loci_monitored": len(cont_reports),
                     "satisfied": all(bool(lr["satisfied"]) for lr in cont_reports),
-                    "robustness_db": round(overall_rho, 3),
+                    "robustness_db": overall_c,
                     "loci": cont_reports,
                 }
             )
@@ -2347,6 +2522,8 @@ def delta_debug_stems(
     stem_pairs: Sequence[tuple[str, Input, Input]],
 ) -> Measurement:
     """Gray-box Zeller ddmin Delta Debugging over paired stems/buses to isolate minimal culprit subset."""
+    if not stem_pairs:
+        raise AudioError("delta_debug_stems requires at least one stem pair")
     sr = mix_a.format.sample_rate
     if any(sa.format.sample_rate != sr or sb.format.sample_rate != sr for _, sa, sb in stem_pairs):
         raise AudioError("all stems must match mix sample rate")
@@ -2365,12 +2542,14 @@ def delta_debug_stems(
     deltas_mono = [sb.mean(axis=1) - sa.mean(axis=1) for sa, sb in zip(stems_a, stems_b, strict=True)]
     full_diff_e = _pair_erb_energy_diff(base_mix_a, base_mix_b, sr)
 
-    # Unexplained master-bus residual (compares actual mix diff vs sum of stem diffs)
+    # Unexplained master-bus residual after fitting scalar linear bus gain
     actual_a = _read_frames(Path(mix_a.path), 0, max_frames).mean(axis=1)
     actual_b = _read_frames(Path(mix_b.path), 0, max_frames).mean(axis=1)
     actual_diff = actual_b - actual_a
     stem_sum_diff = base_mix_b - base_mix_a
-    unexplained_pwr = float(np.mean((actual_diff - stem_sum_diff) ** 2))
+    denom_bus = float(np.dot(stem_sum_diff, stem_sum_diff))
+    bus_gain = max(0.0, float(np.dot(actual_diff, stem_sum_diff)) / denom_bus) if denom_bus > 1e-24 else 1.0
+    unexplained_pwr = float(np.mean((actual_diff - bus_gain * stem_sum_diff) ** 2))
     total_diff_pwr = max(float(np.mean(actual_diff**2)), 1e-30)
     unexplained_db = round(10.0 * float(np.log10(max(unexplained_pwr, 1e-30) / total_diff_pwr)), 1)
 
@@ -2430,6 +2609,7 @@ def delta_debug_stems(
     for i in culprits:
         stem_diff = signal_difference(stem_pairs[i][1], stem_pairs[i][2])
         per_stem[names[i]] = {
+            "lag_s": stem_diff.result.get("lag_s", 0.0),
             "diagnoses": stem_diff.result.get("diagnoses", []),
             "regions": stem_diff.result.get("regions", []),
             "max_erb_margin_db": stem_diff.result.get("erb", {}).get("max_margin_db", 0.0),
@@ -2446,6 +2626,7 @@ def delta_debug_stems(
             "culprit_stems": [names[i] for i in culprits],
             "unchanged_stems": unchanged,
             "ddmin_evaluations": eval_count[0],
+            "bus_gain_fit": round(bus_gain, 4),
             "residual_bus_unexplained_db": unexplained_db,
             "per_stem_diagnosis": per_stem,
         },

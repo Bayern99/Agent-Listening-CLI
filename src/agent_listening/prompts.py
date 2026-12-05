@@ -139,11 +139,20 @@ def _task_text(
         )
     if task == "compare":
         extra = f"\nFocus question: {question}" if question else ""
+        mushra_note = ""
+        if mushra_labels:
+            joined = ", ".join(mushra_labels)
+            mushra_note = (
+                f"\nCalibration check: among the blind candidate clips ({joined}), exactly one is a "
+                "hidden reference excerpt matching clip A and one is a dull 3.5 kHz lowpass-filtered "
+                "anchor of that same excerpt. Identify `hidden_ref_label` (clear hidden reference) and "
+                "`hidden_anchor_label` (muffled lowpass anchor) alongside your comparison."
+            )
         return (
             "Clip A is the earlier or reference version; clip B is the later version. Identify every "
             "perceptible difference between them (what changed, in which voice, where, and how it sounds) "
             "and the important musical properties and relationships that are preserved. Summarize the "
-            f"overall effect of the change in 2-4 sentences.{extra}"
+            f"overall effect of the change in 2-4 sentences.{extra}{mushra_note}"
         )
     if task == "compare-focus":
         if region is None:

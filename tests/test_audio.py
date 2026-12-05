@@ -559,3 +559,163 @@ def test_delta_debug_stems_isolates_single_and_detects_bus(tmp_path):
     assert dd.result["culprit_stems"] == ["mid"]
     assert set(dd.result["unchanged_stems"]) == {"low", "high"}
     assert dd.result["residual_bus_unexplained_db"] < -50.0
+
+
+def test_adversarial_zero_fp_sub60hz_and_dc_with_nearnull(tmp_path):
+    """Adversarial regression: -100 dBFS noise over 30 Hz sub-bass or DC never triggers spectral/audible."""
+    t = np.arange(int(SR * 2.0)) / SR
+    rng = np.random.default_rng(11)
+    for base in (
+        np.stack([0.2 * np.sin(2 * np.pi * 30.0 * t)] * 2, axis=1),
+        np.full((int(SR * 2.0), 2), 0.3),
+    ):
+        noisy = base + rng.normal(0, 1e-5, base.shape)
+        res = _spectral(tmp_path, base, noisy)
+        assert res["audible_change"] is False, res
+        assert res["spectral"]["regions"] == [], res["spectral"]
+        assert res["diagnoses"] == [], res["diagnoses"]
+
+
+def test_equal_power_pan2_stereo_and_resonance_vs_balance_separation(tmp_path):
+    """Equal-power Pan2 -> stereo; masked/breathy resonance -> resonance; bell melody -> balance."""
+    t = np.arange(int(SR * 4.0)) / SR
+    # 1. Equal-power Pan2 center -> left
+    s = 0.2 * (np.sin(2 * np.pi * 220 * t) + 0.5 * np.sin(2 * np.pi * 440 * t))
+    pan_a = np.stack([s * np.sqrt(0.5), s * np.sqrt(0.5)], axis=1)
+    pan_b = pan_a.copy()
+    w = (t >= 1.0) & (t <= 3.0)
+    pan_b[w, 0] = s[w]
+    pan_b[w, 1] = 0.0
+    r_pan = _spectral(tmp_path, pan_a, pan_b)
+    assert any(d["aspect"] == "space" and d["change_kind"] == "stereo" for d in r_pan["diagnoses"]), r_pan[
+        "diagnoses"
+    ]
+
+    # 2. Masked 4-voice low-amplitude Q=8 resonance at 1500 Hz -> timbre/resonance (voi=False)
+    v1 = sum((0.18 / h) * np.sin(2 * np.pi * 440 * h * t + h) for h in range(1, 7))
+    v2 = sum((0.15 / h) * np.sin(2 * np.pi * 330 * h * t + 2 * h) for h in range(1, 7))
+    v3 = sum((0.15 / h) * np.sin(2 * np.pi * 220 * h * t + 3 * h) for h in range(1, 7))
+    v4 = sum((0.20 / (h**1.8)) * np.sin(2 * np.pi * 110 * h * t + 4 * h) for h in range(1, 18))
+    v4_res = _peaking(v4, 1500.0, 8.0, 15.0)
+    ma = np.stack([v1 + v2 + v3 + v4] * 2, axis=1)
+    mb = np.stack([v1 + v2 + v3 + v4_res] * 2, axis=1)
+    d_mask = audio._diagnose_arrays(ma, mb, SR, 0.0, 4.0, 6.0)
+    assert d_mask["aspect"] == "timbre" and d_mask["change_kind"] == "resonance" and d_mask["voi"] is False
+
+    # 3. Breathy wind + Q=8 resonance at 2000 Hz -> timbre/resonance (not texture/entry)
+    rng = np.random.default_rng(1)
+    flute = (
+        0.25 * np.sin(2 * np.pi * 520 * t)
+        + 0.08 * np.sin(2 * np.pi * 1040 * t)
+        + 0.03 * rng.normal(0, 1, t.size)
+    )
+    flute_res = _peaking(flute, 2000.0, 8.0, 15.0)
+    d_br = audio._diagnose_arrays(
+        np.stack([flute] * 2, axis=1), np.stack([flute_res] * 2, axis=1), SR, 0.0, 4.0, 15.0
+    )
+    assert d_br["aspect"] == "timbre" and d_br["change_kind"] == "resonance", d_br
+
+    # 4. Melodic pure-sine bell voice lowered -9 dB -> dynamics/balance (not timbre/resonance)
+    bell = np.zeros_like(t)
+    for i, hz in enumerate((660.0, 740.0, 830.0, 880.0, 990.0, 880.0, 740.0, 660.0)):
+        lo, hi = int(i * 0.5 * SR), int((i + 1) * 0.5 * SR)
+        tl = np.arange(hi - lo) / SR
+        bell[lo:hi] = (
+            0.28
+            * np.minimum(1.0, tl / 0.01)
+            * np.exp(-3.0 * tl)
+            * (np.sin(2 * np.pi * hz * tl) + 0.3 * np.sin(2 * np.pi * hz * 2.01 * tl))
+        )
+    low_v = 0.12 * np.sin(2 * np.pi * 220 * t)
+    mid_v = 0.12 * np.sin(2 * np.pi * 330 * t)
+    d_bal = audio._diagnose_arrays(
+        np.stack([low_v + mid_v + bell] * 2, axis=1),
+        np.stack([low_v + mid_v + 0.35 * bell] * 2, axis=1),
+        SR,
+        0.0,
+        4.0,
+        10.0,
+    )
+    assert d_bal["aspect"] == "dynamics" and d_bal["change_kind"] == "balance", d_bal
+
+
+@given(
+    f1=st.floats(min_value=100.0, max_value=600.0),
+    f2=st.floats(min_value=200.0, max_value=1400.0),
+    amp_a=st.floats(min_value=0.0, max_value=0.25),
+    amp_b=st.floats(min_value=0.05, max_value=0.45),
+    att_a=st.floats(min_value=0.002, max_value=0.10),
+    att_b=st.floats(min_value=0.002, max_value=0.10),
+    dc_a=st.floats(min_value=-0.15, max_value=0.15),
+    dc_b=st.floats(min_value=-0.15, max_value=0.15),
+    seed=st.integers(min_value=0, max_value=50),
+)
+@settings(max_examples=25, deadline=None)
+def test_adversarial_diagnose_arrays_strict_ab_symmetry(f1, f2, amp_a, amp_b, att_a, att_b, dc_a, dc_b, seed):
+    """Adversarial property: _diagnose_arrays aspect and voi are strictly invariant under A <-> B swap."""
+    sr = 16000
+    t = np.arange(int(1.2 * sr)) / sr
+    rng = np.random.default_rng(seed)
+    bg = 0.08 * np.sin(2 * np.pi * f1 * t) + 0.02 * rng.standard_normal(t.size)
+    sa = bg + dc_a
+    sb = bg + dc_b
+    for k in range(3):
+        lo = int(k * 0.4 * sr)
+        n = int(0.36 * sr)
+        tl = np.arange(n) / sr
+        tone = np.sin(2 * np.pi * f2 * tl) + 0.5 * np.sin(4 * np.pi * f2 * tl)
+        sa[lo : lo + n] += amp_a * np.minimum(1.0, tl / att_a) * np.exp(-5.0 * tl) * tone
+        sb[lo : lo + n] += amp_b * np.minimum(1.0, tl / att_b) * np.exp(-5.0 * tl) * tone
+    arr_a = np.stack([sa, sa], axis=1)
+    arr_b = np.stack([sb, sb], axis=1)
+    r_ab = audio._diagnose_arrays(arr_a, arr_b, sr, 0.0, 1.2, 8.0)
+    r_ba = audio._diagnose_arrays(arr_b, arr_a, sr, 0.0, 1.2, 8.0)
+    assert r_ab["aspect"] == r_ba["aspect"], (r_ab, r_ba)
+    assert r_ab["voi"] == r_ba["voi"], (r_ab, r_ba)
+
+
+def test_stl_monitor_long_clip_short_violation_and_identical(tmp_path):
+    """Exact-locus STL catches a 0.16 s violation on a 180 s file and handles PCM-identical pairs."""
+    from agent_listening.evidence import BriefLocus, Protection
+
+    sr = 16000
+    t = np.arange(int(180 * sr)) / sr
+    x = np.stack([0.2 * np.sin(2 * np.pi * 440 * t)] * 2, axis=1)
+    y = x.copy()
+    i0, i1 = int(60.22 * sr), int(60.38 * sr)
+    y[i0:i1] += 0.3 * np.sin(2 * np.pi * 2000 * t[i0:i1])[:, None]
+    pa = write_wav(tmp_path / "long_a.wav", x, sr)
+    pb = write_wav(tmp_path / "long_b.wav", y, sr)
+    ia, ib = _id(pa, "A", "before"), _id(pb, "B", "subject")
+    diff = audio.signal_difference(ia, ib)
+    prot = (Protection("p1", "stay clean", (BriefLocus(60.0, 60.5),)),)
+    stl_bad = audio.monitor_protect_stl(prot, subject=ib, before=ia, diff_measurement=diff)
+    p_bad = stl_bad.result["protections"][0]
+    assert p_bad["satisfied"] is False and p_bad["robustness_db"] < 0.0
+
+    # Identical inputs -> compare-change satisfied=True with positive margin
+    stl_id = audio.monitor_protect_stl(prot, subject=ia, before=ia, diff_measurement=None)
+    p_id = stl_id.result["protections"][0]
+    assert p_id["mode"] == "compare-change" and p_id["satisfied"] is True and p_id["robustness_db"] > 0.0
+
+
+def test_delta_debug_stems_bus_gain_fit_and_empty_error(tmp_path):
+    """Linear bus scaling (0.5x) yields near-zero unexplained bus residual; empty stems raise AudioError."""
+    t = np.arange(int(SR * 2.0)) / SR
+    s1 = np.stack([0.2 * np.sin(2 * np.pi * 220 * t)] * 2, axis=1)
+    s2 = np.stack([0.2 * np.sin(2 * np.pi * 440 * t)] * 2, axis=1)
+    s2_b = s2.copy()
+    s2_b[int(0.5 * SR) : int(1.5 * SR)] *= 0.2
+    ma, mb = 0.5 * (s1 + s2), 0.5 * (s1 + s2_b)
+    ids = {
+        k: _id(write_wav(tmp_path / f"{k}.wav", arr, SR), k, "before")
+        for k, arr in (("s1a", s1), ("s1b", s1), ("s2a", s2), ("s2b", s2_b), ("ma", ma), ("mb", mb))
+    }
+    dd = audio.delta_debug_stems(
+        ids["ma"], ids["mb"], [("s1", ids["s1a"], ids["s1b"]), ("s2", ids["s2a"], ids["s2b"])]
+    )
+    assert dd.result["culprit_stems"] == ["s2"]
+    assert dd.result["bus_gain_fit"] == pytest.approx(0.5, abs=0.02)
+    assert dd.result["residual_bus_unexplained_db"] < -50.0
+    with pytest.raises(audio.AudioError):
+        audio.delta_debug_stems(ids["ma"], ids["mb"], [])

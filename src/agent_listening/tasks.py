@@ -470,7 +470,8 @@ def _stl_claims(
             continue
         pid = str(item.get("id") or "")
         sat = bool(item.get("satisfied"))
-        rho = float(item.get("robustness_db") or 0.0)
+        raw_rho = item.get("robustness_db")
+        rho_txt = f"{float(raw_rho):+.2f} dB" if isinstance(raw_rho, (int, float)) else "n/a"
         mode = str(item.get("mode") or "")
         raw_loci = item.get("loci") or []
         loci = tuple(
@@ -494,7 +495,7 @@ def _stl_claims(
         chk = evidence.Check(
             name=evidence.STL_CHECK,
             result="pass" if sat else "fail",
-            detail=f"STL protection {pid} {verdict_txt} (robustness {rho:+.2f} dB)",
+            detail=f"STL protection {pid} {verdict_txt} (robustness {rho_txt})",
             measurement=stl_m.id,
         )
         out.append(
@@ -503,7 +504,7 @@ def _stl_claims(
                 origin="measurement",
                 text=(
                     f"STL quantitative monitor for protected item {pid} ({mode}): {verdict_txt} "
-                    f"with robustness margin {rho:+.2f} dB."
+                    f"with robustness margin {rho_txt}."
                 ),
                 aspect="other",
                 scale="phrase",
@@ -521,7 +522,8 @@ def _diagnosis_claims(
     diff: Measurement,
     diff_id: str,
     *,
-    counterbalance_aspects: Sequence[str] | None = None,
+    label_a: str = "A",
+    label_b: str = "B",
     id_prefix: str = "m",
 ) -> tuple[evidence.Claim, ...]:
     """Convert deterministic psychoacoustic region diagnoses into measurement differs-claims."""
@@ -546,8 +548,8 @@ def _diagnosis_claims(
         kind = str(diag.get("change_kind") or "acoustic")
         erb_m = float(diag.get("erb_margin_db") or 0.0)
         loci = (
-            evidence.Locus(input="A", start=start, end=end),
-            evidence.Locus(input="B", start=max(0.0, start + lag), end=max(0.0, end + lag)),
+            evidence.Locus(input=label_a, start=start, end=end),
+            evidence.Locus(input=label_b, start=max(0.0, start + lag), end=max(0.0, end + lag)),
         )
         checks: list[evidence.Check] = [
             evidence.Check(
@@ -557,19 +559,6 @@ def _diagnosis_claims(
                 measurement=diff_id,
             )
         ]
-        if counterbalance_aspects is not None:
-            agrees = aspect in counterbalance_aspects
-            checks.append(
-                evidence.Check(
-                    name=evidence.ORDER_CHECK,
-                    result="pass" if agrees else "fail",
-                    detail=(
-                        "deterministic diagnosis reproduced identically under swapped B/A order"
-                        if agrees
-                        else "deterministic diagnosis differed under swapped B/A order"
-                    ),
-                )
-            )
         out.append(
             evidence.make_claim(
                 id=f"{id_prefix}{idx}",
@@ -596,6 +585,7 @@ def _stem_claims(stem_m: Measurement, *, id_prefix: str = "s") -> tuple[evidence
     for stem_name, info in per_stem.items():
         if not isinstance(info, Mapping):
             continue
+        stem_lag = float(info.get("lag_s") or 0.0)
         for diag in info.get("diagnoses") or ():
             if not isinstance(diag, Mapping):
                 continue
@@ -605,7 +595,12 @@ def _stem_claims(stem_m: Measurement, *, id_prefix: str = "s") -> tuple[evidence
                 aspect = "other"
             loci = (
                 evidence.Locus(input="A", start=start, end=end, voice=str(stem_name)),
-                evidence.Locus(input="B", start=start, end=end, voice=str(stem_name)),
+                evidence.Locus(
+                    input="B",
+                    start=max(0.0, start + stem_lag),
+                    end=max(0.0, end + stem_lag),
+                    voice=str(stem_name),
+                ),
             )
             chk = evidence.Check(
                 name=evidence.DIFFERENCE_CHECK,
@@ -815,7 +810,7 @@ def _difference_regions(
     Mapping[str, Sequence[tuple[float, float]]] | None,
     bool,
 ]:
-    """Waveform and spectral regions per input label, each in its own time base."""
+    """Waveform and phase-invariant (spectral + localized ERB/stereo) regions per input label."""
     if measurement is None or not measurement.result.get("available"):
         return {}, False, None, False
     lag = float(measurement.result.get("lag_s", 0.0))
@@ -824,10 +819,19 @@ def _difference_regions(
     spectral: Mapping[str, Sequence[tuple[float, float]]] | None = None
     spectral_global = False
     spec = measurement.result.get("spectral")
+    erb = measurement.result.get("erb")
+    stereo = measurement.result.get("stereo")
     if isinstance(spec, dict) and spec.get("available"):
         a_spec = [(float(r["start"]), float(r["end"])) for r in spec.get("regions", [])]
-        spectral = {"A": a_spec, "B": [(s + lag, e + lag) for s, e in a_spec]}
         spectral_global = bool(spec.get("global_change"))
+        extra_local: list[tuple[float, float]] = []
+        if isinstance(erb, dict) and erb.get("available") and not erb.get("global_change"):
+            extra_local.extend((float(r["start"]), float(r["end"])) for r in erb.get("regions", []))
+        if isinstance(stereo, dict) and stereo.get("available") and not stereo.get("global_change"):
+            extra_local.extend((float(r["start"]), float(r["end"])) for r in stereo.get("regions", []))
+        if not spectral_global and extra_local:
+            a_spec = [*a_spec, *extra_local]
+        spectral = {"A": a_spec, "B": [(s + lag, e + lag) for s, e in a_spec]}
     return (
         {"A": a_regions, "B": b_regions},
         bool(measurement.result.get("global_change")),
@@ -940,6 +944,79 @@ def _collect_uncovered_regions(
     return uncovered
 
 
+def _mushra_candidates(
+    ref_input: Input,
+    span: tuple[float, float],
+    options: Options,
+    *,
+    ref_transport: evidence.Transport | None = None,
+) -> tuple[
+    list[prompts.ClipView],
+    list[evidence.Transport],
+    dict[str, ClipInfo],
+    tuple[str, ...],
+    tuple[str, str],
+]:
+    """Build blind MUSHRA hidden-reference and 3.5 kHz anchor clips for an input span."""
+    lo = max(0.0, span[0])
+    hi = min(ref_input.format.duration_s, span[1])
+    if hi <= lo:
+        lo, hi = 0.0, min(ref_input.format.duration_s, 10.0)
+    tr_ref = (
+        ref_transport
+        if ref_transport is not None
+        else audio.transport(ref_input, options.cache_dir, (lo, hi))
+    )
+    tr_anc = audio.diagnostic_mushra_anchor(ref_input, (lo, hi), options.cache_dir)
+    digest = hashlib.sha256(f"{ref_input.sha256}:{lo:.2f}:{hi:.2f}".encode()).digest()
+    ref_first = (digest[0] % 2) == 0
+    labels = ("C1", "C2")
+    if ref_first:
+        cand_pairs = (("C1", tr_ref), ("C2", tr_anc))
+        expected = ("C1", "C2")
+    else:
+        cand_pairs = (("C1", tr_anc), ("C2", tr_ref))
+        expected = ("C2", "C1")
+    views: list[prompts.ClipView] = []
+    transports: list[evidence.Transport] = []
+    infos: dict[str, ClipInfo] = {}
+    for lbl, tr_c in cand_pairs:
+        views.append(
+            prompts.ClipView(
+                lbl, "before", tr_c.duration_s, tr_c.offset_s, ref_input.format.duration_s, tr_c.channels
+            )
+        )
+        transports.append(tr_c)
+        infos[lbl] = ClipInfo(
+            lbl, ref_input.label, tr_c.offset_s, tr_c.duration_s, ref_input.format.duration_s
+        )
+    return views, transports, infos, labels, expected
+
+
+def _screen_mushra(
+    claims: Sequence[evidence.Claim],
+    payload: Mapping[str, object],
+    expected: tuple[str, str],
+    measurement_id: str,
+) -> tuple[tuple[evidence.Claim, ...], list[str]]:
+    got_ref = payload.get("hidden_ref_label")
+    got_anc = payload.get("hidden_anchor_label")
+    ref_ok = got_ref == expected[0]
+    anc_ok = got_anc == expected[1]
+    detail = f"hidden ref {got_ref!r}=={expected[0]!r}, anchor {got_anc!r}=={expected[1]!r}"
+    kept, dropped = evidence.apply_mushra_screen(
+        claims,
+        hidden_ref_ok=ref_ok,
+        hidden_anchor_ok=anc_ok,
+        detail=detail,
+        measurement_id=measurement_id,
+    )
+    lims: list[str] = []
+    if not (ref_ok and anc_ok):
+        lims.append(f"{LIM_MUSHRA_FAILED}: intercepted {len(dropped)} claims ({detail})")
+    return kept, lims
+
+
 def _build_diagnostic_probe(
     inputs: Sequence[Input],
     diff: Measurement,
@@ -950,6 +1027,7 @@ def _build_diagnostic_probe(
     *,
     include_transforms: bool,
     mushra: bool,
+    swapped: bool = False,
 ) -> tuple[
     list[prompts.ClipView],
     list[evidence.Transport],
@@ -960,8 +1038,12 @@ def _build_diagnostic_probe(
     """Build matched excerpts plus optional diagnostic audio transforms and MUSHRA blind anchors."""
     tr_a = audio.transport(inputs[0], options.cache_dir, window_a)
     tr_b = audio.transport(inputs[1], options.cache_dir, window_b)
-    views = [_clip_view(inputs[0], tr_a), _clip_view(inputs[1], tr_b)]
-    transports = [tr_a, tr_b]
+    if swapped:
+        views = [_clip_view(inputs[1], tr_b), _clip_view(inputs[0], tr_a)]
+        transports = [tr_b, tr_a]
+    else:
+        views = [_clip_view(inputs[0], tr_a), _clip_view(inputs[1], tr_b)]
+        transports = [tr_a, tr_b]
     clip_infos = {"A": _clip_info(inputs[0], tr_a), "B": _clip_info(inputs[1], tr_b)}
 
     if include_transforms:
@@ -1040,7 +1122,7 @@ def _build_diagnostic_probe(
                     )
                 except audio.AudioError:
                     pass
-            elif kind == "resonance" and isinstance(metrics.get("peak_hz"), (int, float)):
+            elif kind in ("resonance", "timbre") and isinstance(metrics.get("peak_hz"), (int, float)):
                 f_pk = float(metrics["peak_hz"])
                 if f_pk > 100.0:
                     try:
@@ -1067,25 +1149,12 @@ def _build_diagnostic_probe(
     mushra_labels: tuple[str, ...] = ()
     mushra_expected: tuple[str, str] | None = None
     if mushra:
-        tr_anc = audio.diagnostic_mushra_anchor(inputs[0], window_a, options.cache_dir)
-        # Deterministic blind permutation from content hash + span
-        digest = hashlib.sha256(f"{inputs[0].sha256}:{window_a[0]:.2f}:{window_a[1]:.2f}".encode()).digest()
-        ref_first = (digest[0] % 2) == 0
-        mushra_labels = ("C1", "C2")
-        if ref_first:
-            cand_pairs = (("C1", tr_a), ("C2", tr_anc))
-            mushra_expected = ("C1", "C2")
-        else:
-            cand_pairs = (("C1", tr_anc), ("C2", tr_a))
-            mushra_expected = ("C2", "C1")
-        for lbl, tr_c in cand_pairs:
-            views.append(
-                prompts.ClipView(
-                    lbl, "before", tr_c.duration_s, tr_c.offset_s, inputs[0].format.duration_s, tr_c.channels
-                )
-            )
-            transports.append(tr_c)
-            clip_infos[lbl] = ClipInfo(lbl, "A", tr_c.offset_s, tr_c.duration_s, inputs[0].format.duration_s)
+        m_views, m_trs, m_infos, mushra_labels, mushra_expected = _mushra_candidates(
+            inputs[0], window_a, options, ref_transport=tr_a
+        )
+        views.extend(m_views)
+        transports.extend(m_trs)
+        clip_infos.update(m_infos)
 
     return views, transports, clip_infos, mushra_labels, mushra_expected
 
@@ -1145,21 +1214,21 @@ def compare(
     numbered_pre = _renumber(measurements)
     diff_id = numbered_pre[1].id
 
-    # Empirical A/B symmetry check for deterministic diagnoses under --counterbalance
-    cb_aspects: list[str] | None = None
+    # Empirical region-level A/B symmetry check for deterministic diagnoses under --counterbalance
+    det_claims = _diagnosis_claims(diff, diff_id, id_prefix="m")
     if counterbalance and diff.result.get("available") and diff.result.get("audible_change"):
         diff_rev = audio.signal_difference(inputs[1], inputs[0])
-        cb_aspects = [
-            str(d.get("aspect")) for d in (diff_rev.result.get("diagnoses") or ()) if isinstance(d, Mapping)
-        ]
-
-    det_claims = _diagnosis_claims(diff, diff_id, counterbalance_aspects=cb_aspects, id_prefix="m")
-    if counterbalance:
-        det_claims = tuple(
+        rev_claims = _diagnosis_claims(diff_rev, diff_id, label_a="B", label_b="A", id_prefix="mk")
+        det_claims, _ = evidence.apply_order_check(det_claims, rev_claims)
+        kept_det = tuple(
             c
             for c in det_claims
             if not any(ch.name == evidence.ORDER_CHECK and ch.result == "fail" for ch in c.checks)
         )
+        dropped_det = len(det_claims) - len(kept_det)
+        if dropped_det:
+            extra.append(f"{LIM_ORDER_INTERCEPTED}: {dropped_det}")
+        det_claims = kept_det
     stem_claims: tuple[evidence.Claim, ...] = ()
     for nm in numbered_pre:
         if nm.kind == "stem-delta-debug":
@@ -1203,28 +1272,20 @@ def compare(
             0,
         )
 
-    transports = _transports(inputs, options, {})
-    clips = {inp.label: _clip_info(inp, tr) for inp, tr in zip(inputs, transports, strict=True)}
-    built = prompts.build(
-        "compare",
-        [_clip_view(inputs[0], transports[0]), _clip_view(inputs[1], transports[1])],
-        question=question,
-        contexts=ctx_views,
-    )
-
-    def post(claims: tuple[evidence.Claim, ...]) -> tuple[evidence.Claim, ...]:
-        return evidence.apply_difference_check(
-            claims,
-            regions=regions,
-            global_change=global_change,
-            measurement_id=diff_id,
-            spectral_regions=spectral_regions,
-            spectral_global=spectral_global,
-        )
-
     def _run_follow_up_region(
-        n: int, region: Mapping[str, Any]
-    ) -> tuple[tuple[evidence.Claim, ...], tuple[evidence.Transport, ...], gemini.Reply | None, list[str]]:
+        n: int,
+        region: Mapping[str, Any],
+        *,
+        swapped: bool = False,
+        tag_guided: bool = True,
+        id_prefix: str | None = None,
+    ) -> tuple[
+        tuple[evidence.Claim, ...],
+        tuple[evidence.Transport, ...],
+        gemini.Reply | None,
+        list[str],
+        gemini.ProviderError | None,
+    ]:
         start, end = float(region["start"]), float(region["end"])
         lag = float(diff.result.get("lag_s", 0.0))
         window_a = (max(0.0, start - 2.0), min(inputs[0].format.duration_s, end + 2.0))
@@ -1242,6 +1303,7 @@ def compare(
             options,
             include_transforms=include_diag,
             mushra=mushra,
+            swapped=swapped,
         )
         built_f = prompts.build(
             "compare-focus",
@@ -1253,49 +1315,205 @@ def compare(
         try:
             reply = _listen_or_dry(options, built_f, trs_f)
         except gemini.ProviderError as exc:
-            return (), (), None, [f"FOLLOW_UP_FAILED: {exc.code}"]
+            return (), (), None, [f"FOLLOW_UP_FAILED: {exc.code}"], exc
         if reply is None:
-            return (), (), None, []
-        run_claims, run_problems = evidence.claims_from_model(reply.payload, clip_infos, id_prefix=f"f{n}_")
+            return (), (), None, [], None
+        pref = id_prefix if id_prefix is not None else (f"fk{n}_" if swapped else f"f{n}_")
+        run_claims, run_problems = evidence.claims_from_model(reply.payload, clip_infos, id_prefix=pref)
         run_claims = evidence.apply_difference_check(
             run_claims,
             regions=regions,
-            global_change=False,
+            global_change=global_change,
             measurement_id=diff_id,
             spectral_regions=spectral_regions,
             spectral_global=spectral_global,
         )
         lims = list(_problems_limitations(run_problems))
         if m_expected is not None:
-            got_ref = reply.payload.get("hidden_ref_label")
-            got_anc = reply.payload.get("hidden_anchor_label")
-            ref_ok = got_ref == m_expected[0]
-            anc_ok = got_anc == m_expected[1]
-            detail = f"hidden ref {got_ref!r}=={m_expected[0]!r}, anchor {got_anc!r}=={m_expected[1]!r}"
-            run_claims, dropped = evidence.apply_mushra_screen(
-                run_claims,
-                hidden_ref_ok=ref_ok,
-                hidden_anchor_ok=anc_ok,
-                detail=detail,
-                measurement_id=diff_id,
+            run_claims, m_lims = _screen_mushra(run_claims, reply.payload, m_expected, diff_id)
+            lims.extend(m_lims)
+        if tag_guided:
+            guided = evidence.Check(
+                name="measurement-guided",
+                result="pass",
+                detail=f"re-heard after measured difference region {start:.2f}-{end:.2f} s was pointed out",
+                measurement=diff_id,
             )
-            if dropped:
-                lims.append(f"{LIM_MUSHRA_FAILED}: intercepted {len(dropped)} claims ({detail})")
-        guided = evidence.Check(
-            name="measurement-guided",
-            result="pass",
-            detail=f"re-heard after measured difference region {start:.2f}-{end:.2f} s was pointed out",
-            measurement=diff_id,
-        )
-        tagged = tuple(
-            replace(
-                claim,
-                checks=(*claim.checks, guided),
-                status=evidence.derive_status(claim.loci, (*claim.checks, guided)),
+            run_claims = tuple(
+                replace(
+                    claim,
+                    checks=(*claim.checks, guided),
+                    status=evidence.derive_status(claim.loci, (*claim.checks, guided)),
+                )
+                for claim in run_claims
             )
-            for claim in run_claims
+        return run_claims, tuple(trs_f), reply, lims, None
+
+    # Direct VoI > 0 diagnostic-transform probe fast path (parallel, symmetric when counterbalanced)
+    voi_regions = [
+        {"start": float(d["start"]), "end": float(d["end"]), "peak_db": float(d.get("erb_margin_db", 0.0))}
+        for d in diagnoses
+        if isinstance(d, Mapping) and bool(d.get("voi"))
+    ]
+    if (
+        probe_mode == "auto"
+        and audible
+        and any_voi
+        and voi_regions
+        and question is None
+        and follow_up > 0
+        and not options.dry_run
+    ):
+        selected = voi_regions[:follow_up]
+        probe_transports: list[evidence.Transport] = []
+        probe_replies: list[gemini.Reply] = []
+        probe_lims: list[str] = list(extra)
+        probe_claims: list[evidence.Claim] = []
+        first_err: gemini.ProviderError | None = None
+        if not counterbalance:
+            if len(selected) == 1:
+                results_p = [_run_follow_up_region(0, selected[0], tag_guided=False, id_prefix="p0_")]
+            else:
+                with ThreadPoolExecutor(max_workers=min(4, len(selected))) as pool:
+                    futs = [
+                        pool.submit(_run_follow_up_region, n, reg, tag_guided=False, id_prefix=f"p{n}_")
+                        for n, reg in enumerate(selected)
+                    ]
+                    results_p = [fut.result() for fut in futs]
+            for rc, rt, rep, rlim, rerr in results_p:
+                probe_claims.extend(rc)
+                probe_transports.extend(rt)
+                if rep is not None:
+                    probe_replies.append(rep)
+                if rerr is not None and first_err is None:
+                    first_err = rerr
+                probe_lims.extend(rlim)
+        else:
+            with ThreadPoolExecutor(max_workers=min(4, 2 * len(selected))) as pool:
+                pair_futs = [
+                    (
+                        pool.submit(
+                            _run_follow_up_region, n, reg, swapped=False, tag_guided=False, id_prefix=f"p{n}_"
+                        ),
+                        pool.submit(
+                            _run_follow_up_region, n, reg, swapped=True, tag_guided=False, id_prefix=f"pk{n}_"
+                        ),
+                    )
+                    for n, reg in enumerate(selected)
+                ]
+                pair_res = [(f1.result(), f2.result()) for f1, f2 in pair_futs]
+            for (rc1, rt1, rep1, rlim1, rerr1), (rc2, rt2, rep2, rlim2, rerr2) in pair_res:
+                probe_transports.extend(rt1)
+                probe_transports.extend(rt2)
+                probe_lims.extend(rlim1)
+                probe_lims.extend(rlim2)
+                if rep1 is not None:
+                    probe_replies.append(rep1)
+                if rep2 is not None:
+                    probe_replies.append(rep2)
+                for err_cand in (rerr1, rerr2):
+                    if err_cand is not None and first_err is None:
+                        first_err = err_cand
+                if rep1 is not None and rep2 is not None:
+                    c1_ord, c2_ord = evidence.apply_order_check(rc1, rc2)
+                    kept_p, drop_p = evidence.filter_order_consistent((*c1_ord, *c2_ord))
+                    if drop_p:
+                        probe_lims.append(f"{LIM_ORDER_INTERCEPTED}: {len(drop_p)}")
+                    probe_claims.extend(kept_p)
+        if not probe_replies and first_err is not None:
+            return (
+                _failed_evidence(
+                    task="compare",
+                    inputs=inputs,
+                    contexts=ctx_files,
+                    brief=None,
+                    request=request,
+                    transports=probe_transports,
+                    measurements=measurements,
+                    error=first_err,
+                    limitations=_limitations(probe_transports, ctx_files, inputs, False, probe_lims),
+                ),
+                3,
+            )
+        all_p_claims = (*probe_claims, *det_claims, *stem_claims)
+        probe_lims.append(LIM_FOLLOW_UP)
+        p_summary = str(probe_replies[0].payload.get("summary") or "") if probe_replies else ""
+        if not p_summary:
+            p_summary = " ".join(c.text for c in all_p_claims[:4])
+        probe_schema = prompts.build(
+            "compare-focus",
+            [_clip_view(inputs[0], probe_transports[0]), _clip_view(inputs[1], probe_transports[1])]
+            if len(probe_transports) >= 2
+            else [],
+            question=question,
+            region=(0.0, 1.0),
         )
-        return tagged, tuple(trs_f), reply, lims
+        producer_p = (
+            _producer(options, probe_replies, probe_schema.system, probe_schema.prompt, probe_schema.schema)
+            if probe_replies
+            else None
+        )
+        return (
+            _evidence(
+                task="compare",
+                status="complete",
+                request=request,
+                inputs=inputs,
+                contexts=ctx_files,
+                transports=probe_transports,
+                measurements=measurements,
+                claims=all_p_claims,
+                summary=p_summary,
+                producer=producer_p,
+                limitations=_limitations(
+                    probe_transports, ctx_files, inputs, bool(probe_replies), probe_lims
+                ),
+            ),
+            0,
+        )
+
+    transports = _transports(inputs, options, {})
+    clips = {inp.label: _clip_info(inp, tr) for inp, tr in zip(inputs, transports, strict=True)}
+    main_mushra_views: list[prompts.ClipView] = []
+    main_mushra_trs: list[evidence.Transport] = []
+    main_mushra_labels: tuple[str, ...] = ()
+    main_mushra_expected: tuple[str, str] | None = None
+    if mushra:
+        first_reg = (diff.result.get("regions") or (None,))[0]
+        if isinstance(first_reg, Mapping):
+            m_span = (
+                max(0.0, float(first_reg["start"]) - 1.0),
+                min(inputs[0].format.duration_s, float(first_reg["start"]) + 9.0),
+            )
+        else:
+            m_span = (0.0, min(inputs[0].format.duration_s, 10.0))
+        (
+            main_mushra_views,
+            main_mushra_trs,
+            main_mushra_infos,
+            main_mushra_labels,
+            main_mushra_expected,
+        ) = _mushra_candidates(inputs[0], m_span, options)
+        clips.update(main_mushra_infos)
+
+    main_transports = (*transports, *main_mushra_trs)
+    built = prompts.build(
+        "compare",
+        [_clip_view(inputs[0], transports[0]), _clip_view(inputs[1], transports[1]), *main_mushra_views],
+        question=question,
+        contexts=ctx_views,
+        mushra_labels=main_mushra_labels,
+    )
+
+    def post(claims: tuple[evidence.Claim, ...]) -> tuple[evidence.Claim, ...]:
+        return evidence.apply_difference_check(
+            claims,
+            regions=regions,
+            global_change=global_change,
+            measurement_id=diff_id,
+            spectral_regions=spectral_regions,
+            spectral_global=spectral_global,
+        )
 
     def follow_ups(
         checked: tuple[evidence.Claim, ...],
@@ -1316,7 +1534,7 @@ def compare(
             with ThreadPoolExecutor(max_workers=min(4, len(uncovered))) as pool:
                 futs = [pool.submit(_run_follow_up_region, n, reg) for n, reg in enumerate(uncovered)]
                 results_f = [fut.result() for fut in futs]
-        for rc, rt, rep, rlim in results_f:
+        for rc, rt, rep, rlim, _rerr in results_f:
             out_claims.extend(rc)
             out_transports.extend(rt)
             if rep is not None:
@@ -1327,35 +1545,102 @@ def compare(
         return tuple(out_claims), tuple(out_transports), replies_f, limitations_f
 
     if not counterbalance:
-        ev, code = _run_single(
-            task="compare",
-            inputs=inputs,
-            contexts=ctx_files,
-            brief=None,
-            request=request,
-            transports=transports,
-            measurements=measurements,
-            clips=clips,
-            built=built,
-            options=options,
-            post=post,
-            follow_up=follow_ups,
-            base_limitations=extra,
+        if main_mushra_expected is None:
+            ev, code = _run_single(
+                task="compare",
+                inputs=inputs,
+                contexts=ctx_files,
+                brief=None,
+                request=request,
+                transports=main_transports,
+                measurements=measurements,
+                clips=clips,
+                built=built,
+                options=options,
+                post=post,
+                follow_up=follow_ups,
+                base_limitations=extra,
+            )
+            if (
+                code == 0
+                and ev.status == "complete"
+                and (det_claims or stem_claims)
+                and probe_mode != "always"
+            ):
+                ev = replace(ev, claims=(*ev.claims, *det_claims, *stem_claims))
+            return ev, code
+
+        extra_m: list[str] = list(extra)
+        try:
+            reply_m = _listen_or_dry(options, built, main_transports)
+        except gemini.ProviderError as exc:
+            return (
+                _failed_evidence(
+                    task="compare",
+                    inputs=inputs,
+                    contexts=ctx_files,
+                    brief=None,
+                    request=request,
+                    transports=main_transports,
+                    measurements=measurements,
+                    error=exc,
+                    limitations=_limitations(main_transports, ctx_files, inputs, False, extra_m),
+                ),
+                3,
+            )
+        m_claims: tuple[evidence.Claim, ...] = ()
+        m_summary = ""
+        m_producer = None
+        all_trs = list(main_transports)
+        if reply_m is None:
+            extra_m.append(LIM_DRY_RUN)
+            m_status = "partial"
+        else:
+            m_claims, m_probs = evidence.claims_from_model(reply_m.payload, clips)
+            m_claims = post(m_claims)
+            extra_m.extend(_problems_limitations(m_probs))
+            m_claims, m_lims = _screen_mushra(m_claims, reply_m.payload, main_mushra_expected, diff_id)
+            extra_m.extend(m_lims)
+            m_replies = [reply_m]
+            f_claims, f_trs, f_reps, f_lims = follow_ups(m_claims)
+            m_claims = (*m_claims, *f_claims)
+            if probe_mode != "always" and (det_claims or stem_claims):
+                m_claims = (*m_claims, *det_claims, *stem_claims)
+            all_trs.extend(f_trs)
+            m_replies.extend(f_reps)
+            extra_m.extend(f_lims)
+            m_summary = str(reply_m.payload.get("summary") or "")
+            m_producer = _producer(options, m_replies, built.system, built.prompt, built.schema)
+            m_status = "complete"
+        return (
+            _evidence(
+                task="compare",
+                status=m_status,
+                request=request,
+                inputs=inputs,
+                contexts=ctx_files,
+                transports=all_trs,
+                measurements=measurements,
+                claims=m_claims,
+                summary=m_summary,
+                producer=m_producer,
+                limitations=_limitations(all_trs, ctx_files, inputs, reply_m is not None, extra_m),
+            ),
+            0,
         )
-        if code == 0 and ev.status == "complete" and (det_claims or stem_claims) and probe_mode != "always":
-            ev = replace(ev, claims=(*ev.claims, *det_claims, *stem_claims))
-        return ev, code
 
     def _compare_run(
         order_indices: tuple[int, int], prefix: str
-    ) -> tuple[gemini.Reply | None, tuple[evidence.Claim, ...], tuple[str, ...], str]:
+    ) -> tuple[gemini.Reply | None, tuple[evidence.Claim, ...], tuple[str, ...], str, list[str]]:
         """One listening call: clips and audio in the same presentation order."""
-        views = [_clip_view(inputs[i], transports[i]) for i in order_indices]
-        run_transport = [transports[i] for i in order_indices]
-        built_run = prompts.build("compare", views, question=question, contexts=ctx_views)
+        views = [*(_clip_view(inputs[i], transports[i]) for i in order_indices), *main_mushra_views]
+        run_transport = [*(transports[i] for i in order_indices), *main_mushra_trs]
+        built_run = prompts.build(
+            "compare", views, question=question, contexts=ctx_views, mushra_labels=main_mushra_labels
+        )
         reply = _listen_or_dry(options, built_run, run_transport)
         if reply is None:
-            return None, (), (), ""
+            return None, (), (), "", []
         run_claims, run_problems = evidence.claims_from_model(reply.payload, clips, id_prefix=prefix)
         run_claims = evidence.apply_difference_check(
             run_claims,
@@ -1365,7 +1650,10 @@ def compare(
             spectral_regions=spectral_regions,
             spectral_global=spectral_global,
         )
-        return reply, run_claims, tuple(run_problems), str(reply.payload.get("summary") or "")
+        m_lims: list[str] = []
+        if main_mushra_expected is not None:
+            run_claims, m_lims = _screen_mushra(run_claims, reply.payload, main_mushra_expected, diff_id)
+        return reply, run_claims, tuple(run_problems), str(reply.payload.get("summary") or ""), m_lims
 
     extra_limitations = list(extra)
     replies: list[gemini.Reply] = []
@@ -1388,25 +1676,27 @@ def compare(
                 contexts=ctx_files,
                 brief=None,
                 request=request,
-                transports=transports,
+                transports=main_transports,
                 measurements=measurements,
                 error=exc,
-                limitations=_limitations(transports, ctx_files, inputs, False, extra_limitations),
+                limitations=_limitations(main_transports, ctx_files, inputs, False, extra_limitations),
             ),
             3,
         )
-    for reply, run_claims, run_problems, run_summary in run_outputs:
+    for reply, run_claims, run_problems, run_summary, m_lims in run_outputs:
         if reply is None:
             continue
         replies.append(reply)
         all_claims.append(run_claims)
         problems.extend(run_problems)
         summaries.append(run_summary)
+        extra_limitations.extend(m_lims)
     first, second = [*all_claims, (), ()][:2]
     first, second = evidence.apply_order_check(first, second)
     claims, intercepted = evidence.filter_order_consistent((*first, *second))
     if intercepted:
         extra_limitations.append(f"{LIM_ORDER_INTERCEPTED}: {len(intercepted)}")
+    all_cb_transports: list[evidence.Transport] = list(main_transports)
     if not replies:
         extra_limitations.append(LIM_DRY_RUN)
         status = "partial"
@@ -1417,14 +1707,14 @@ def compare(
         claims = (*claims, *f_claims)
         if probe_mode != "always" and (det_claims or stem_claims):
             claims = (*claims, *det_claims, *stem_claims)
-        transports = (*transports, *f_transports)
+        all_cb_transports.extend(f_transports)
         replies += f_replies
         extra_limitations.extend(f_limits)
         status = "complete"
         summary = summaries[0] if summaries else ""
         producer = _producer(options, replies, built.system, built.prompt, built.schema)
     extra_limitations.extend(_problems_limitations(problems))
-    limitations = _limitations(transports, ctx_files, inputs, bool(replies), extra_limitations)
+    limitations = _limitations(all_cb_transports, ctx_files, inputs, bool(replies), extra_limitations)
     return (
         _evidence(
             task="compare",
@@ -1432,7 +1722,7 @@ def compare(
             request=request,
             inputs=inputs,
             contexts=ctx_files,
-            transports=transports,
+            transports=all_cb_transports,
             measurements=measurements,
             claims=claims,
             summary=summary,
@@ -1683,8 +1973,13 @@ def review(
                     text=pr.text,
                     loci=tuple((loc.start, loc.end, loc.voice) for loc in pr.loci),
                     stl_summary=(
-                        f"mode={stl_by_id[pr.id]['mode']}, satisfied={stl_by_id[pr.id]['satisfied']}, "
-                        f"robustness={stl_by_id[pr.id]['robustness_db']} dB"
+                        (
+                            f"mode={stl_by_id[pr.id]['mode']}, satisfied={stl_by_id[pr.id]['satisfied']}, "
+                            f"robustness={stl_by_id[pr.id]['robustness_db']} dB"
+                            if stl_by_id[pr.id]["robustness_db"] is not None
+                            else f"mode={stl_by_id[pr.id]['mode']}, "
+                            f"satisfied={stl_by_id[pr.id]['satisfied']}, robustness=n/a"
+                        )
                         if pr.id in stl_by_id and stl_by_id[pr.id].get("loci_monitored")
                         else None
                     ),
@@ -1750,6 +2045,12 @@ def review(
                 )
         # Append goal-blind deterministic measurement claims after model claims
         extra_det: list[evidence.Claim] = []
+        if before is not None and not identical and "signal-difference" in by_kind:
+            extra_det.extend(
+                _diagnosis_claims(
+                    by_kind["signal-difference"], by_kind["signal-difference"].id, id_prefix="d"
+                )
+            )
         if "acoustic-profile" in by_kind:
             extra_det.extend(
                 _profile_claims(

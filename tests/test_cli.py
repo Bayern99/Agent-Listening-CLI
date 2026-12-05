@@ -1012,3 +1012,91 @@ def test_compare_graybox_stem_delta_debugging(tmp_path):
         c["origin"] == "measurement" and any(loc.get("voice") == "high" for loc in c["loci"])
         for c in ev["claims"]
     )
+
+
+def test_compare_mushra_hard_intercepts_main_call_and_counterbalanced(tmp_path):
+    """MUSHRA calibration failure hard-intercepts unreliable claims on the main compare call too."""
+    a, b = _compare_pair(tmp_path, [(1.0, 2.5, 3.0)])
+    bad_main = {
+        "summary": "unreliable",
+        "hidden_ref_label": "C1",
+        "hidden_anchor_label": "C1",
+        "claims": [
+            {
+                "text": "unreliable main-call claim",
+                "aspect": "dynamics",
+                "scale": "event",
+                "loci": [{"clip": "A", "start": 1.0, "end": 2.5}],
+                "relation": "differs",
+                "basis": "audio",
+                "confidence": "high",
+            }
+        ],
+    }
+    env, log = _env(tmp_path, FAKE_GEMINI_REPLY=_reply(tmp_path, bad_main))
+    proc = _run(["compare", str(a), str(b), "--mushra", "--probe-mode", "always", "--follow-up", "0"], env)
+    assert proc.returncode == 0, proc.stderr
+    ev = json.loads(proc.stdout)
+    assert not [c for c in ev["claims"] if c["origin"] == "model"]
+    assert any(lim.startswith("MUSHRA_CALIBRATION_FAILED") for lim in ev["limitations"])
+    gens = [e for e in read_log(log) if e["argv"][:1] == ["generate"]]
+    assert "hidden_ref_label" in gens[0]["argv"][1]
+
+    # Counterbalanced + MUSHRA also intercepts unreliable claims on both calls
+    proc_cb = _run(
+        [
+            "compare",
+            str(a),
+            str(b),
+            "--mushra",
+            "--counterbalance",
+            "--probe-mode",
+            "always",
+            "--follow-up",
+            "0",
+        ],
+        env,
+    )
+    assert proc_cb.returncode == 0, proc_cb.stderr
+    ev_cb = json.loads(proc_cb.stdout)
+    assert not [c for c in ev_cb["claims"] if c["origin"] == "model"]
+    assert any(lim.startswith("MUSHRA_CALIBRATION_FAILED") for lim in ev_cb["limitations"])
+
+
+def test_compare_auto_direct_voi_probe_uses_diagnostic_transforms_and_order_gate(tmp_path):
+    """When VoI > 0 in auto mode, compare launches diagnostic RES probe directly and order-gates under CB."""
+    t = np.arange(int(3.0 * SR)) / SR
+    rng = np.random.default_rng(9)
+    # Construct a VoI=True complex timbre/content substitution (noise texture replacing harmonic tones)
+    base = 0.15 * np.sin(2 * np.pi * 220 * t) + 0.10 * np.sin(2 * np.pi * 330 * t)
+    mod = base.copy()
+    lo, hi = int(1.0 * SR), int(2.0 * SR)
+    mod[lo:hi] = 0.18 * rng.standard_normal(hi - lo)
+    a, b = _write_pair(tmp_path, np.stack([base] * 2, axis=1), np.stack([mod] * 2, axis=1))
+    r1 = {
+        "summary": "inconsistent",
+        "claims": [
+            {
+                "text": "hallucinated pitch change",
+                "aspect": "pitch",
+                "scale": "event",
+                "loci": [{"clip": "A", "start": 1.0, "end": 2.0}],
+                "relation": "differs",
+                "basis": "audio",
+                "confidence": "high",
+            }
+        ],
+    }
+    r2 = {"summary": "empty", "claims": []}
+    r1p, r2p = tmp_path / "v1.json", tmp_path / "v2.json"
+    r1p.write_text(json.dumps(r1))
+    r2p.write_text(json.dumps(r2))
+    env, log = _env(tmp_path, FAKE_GEMINI_REPLY=str(r1p), FAKE_GEMINI_REPLY_SWAPPED=str(r2p))
+    proc = _run(["compare", str(a), str(b), "--counterbalance"], env)
+    assert proc.returncode == 0, proc.stderr
+    ev = json.loads(proc.stdout)
+    gens = [e for e in read_log(log) if e["argv"][:1] == ["generate"]]
+    assert len(gens) == 2
+    assert all("Clip RES" in g["argv"][1] for g in gens)
+    assert not [c for c in ev["claims"] if c["origin"] == "model" and c["relation"] == "differs"]
+    assert any(lim.startswith("ORDER_INCONSISTENT_INTERCEPTED") for lim in ev["limitations"])

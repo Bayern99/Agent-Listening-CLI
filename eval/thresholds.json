@@ -1,5 +1,5 @@
 {
-  "registered": "after pilot-v2 and revision-v3 (wheel sha256 38eb35bcb1f3d9d7342ffb290a8e2d9f67ac4aa633f1562786d299cba41ffba9), before any holdout-v2 run",
+  "registered": "after pilot-v3 and revision-v3 (wheel sha256 f66f3e014cb62414d3c8992541a95b0dba0b26ec7ddf3e812c5d026e0ae15a59), before holdout-v3 run",
   "pilot_basis": "pilot-v2: aspect-correct change detection 7/7 (100%), deterministic onset Hit@3s 7/7, false positives 0/case, near-null hallucinated differences 0/1 (0 calls), identical pairs 0 model calls, choice accuracy 5/7 (world-slendro 3/3), compare median wall 0.55 s; revision-v3: goal-blind review defect flagged 5/5, control false alarms 0/5",
   "added_after_pilot": [
     "change/*.located_any_aspect: difference claim overlapping the true region within 3 s, any aspect",

@@ -1132,7 +1132,7 @@ def test_stl_robustness_exact_and_boundaries():
     r_empty = evidence.stl_robustness(windows, 5.0, 6.0, 3.0, upper_bound=True)
     assert r_empty == {
         "satisfied": False,
-        "robustness": 0.0,
+        "robustness": None,
         "worst_t": None,
         "worst_value": None,
         "samples": 0,

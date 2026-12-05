@@ -836,7 +836,7 @@ def stl_robustness(
     if not overlapping:
         return {
             "satisfied": False,
-            "robustness": 0.0,
+            "robustness": None,
             "worst_t": None,
             "worst_value": None,
             "samples": 0,
