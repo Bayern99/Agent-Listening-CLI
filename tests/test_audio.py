@@ -402,3 +402,160 @@ def test_spectral_identical_inputs(tmp_path):
     assert spec["available"] is True
     assert spec["regions"] == []
     assert spec["changed_fraction"] == 0
+
+
+# --- ERB/JND masking, A/B symmetry, diagnostic transforms, acoustic profile, STL, ddmin ---
+
+
+@given(
+    st.floats(min_value=150.0, max_value=1200.0),
+    st.integers(min_value=0, max_value=999),
+)
+@settings(max_examples=12, deadline=None, suppress_health_check=[HealthCheck.function_scoped_fixture])
+def test_adversarial_zero_false_positive_nearnull_and_phase(tmp_path, freq, seed):
+    """Adversarial property: -100 dBFS noise, polarity flip, and all-pass never trigger audible_change."""
+    t = np.arange(int(SR * 2.0)) / SR
+    sig = 0.2 * (np.sin(2 * np.pi * freq * t) + 0.4 * np.sin(2 * np.pi * 2 * freq * t))
+    base = np.stack([sig, sig], axis=1)
+    rng = np.random.default_rng(seed)
+    noisy = base + rng.normal(0, 1e-5, base.shape)
+    res_null = _spectral(tmp_path, base, noisy)
+    assert res_null["audible_change"] is False and res_null["diagnoses"] == []
+
+    res_flip = _spectral(tmp_path, base, -base)
+    assert res_flip["audible_change"] is False and res_flip["diagnoses"] == []
+
+    freqs = np.fft.rfftfreq(len(base), 1.0 / SR)
+    ap = np.exp(-1j * 2.0 * np.arctan(freqs / 600.0))
+    dispersed = np.fft.irfft(np.fft.rfft(base, axis=0) * ap[:, None], len(base), axis=0)
+    res_ap = _spectral(tmp_path, base, dispersed)
+    assert res_ap["audible_change"] is False and res_ap["diagnoses"] == []
+
+
+def test_deterministic_diagnosis_ab_symmetry_all_families(tmp_path):
+    """Every core acoustic edit is diagnosed with the right aspect AND identical aspect under A <-> B swap."""
+    t = np.arange(int(SR * 4.0)) / SR
+    step = 0.5
+    v1, v2 = np.zeros_like(t), np.zeros_like(t)
+    for i, f0 in enumerate((110.0, 130.8, 146.8, 130.8, 110.0, 123.5, 130.8, 110.0)):
+        loc = t - i * step
+        on = (loc >= 0) & (loc < step)
+        env = np.minimum(1.0, loc[on] / 0.015) * np.exp(-3.0 * loc[on] / step)
+        v1[on] += 0.18 * env * (np.sin(2 * np.pi * f0 * loc[on]) + 0.4 * np.sin(4 * np.pi * f0 * loc[on]))
+        v2[on] += (
+            0.16
+            * env
+            * (
+                np.sin(2 * np.pi * 3.0 * f0 * loc[on])
+                + 0.35 * np.sin(2 * np.pi * 6.0 * f0 * loc[on])
+                + 0.25 * np.sin(2 * np.pi * 12.0 * f0 * loc[on])
+            )
+        )
+    base = np.stack([v1 + v2, v1 + v2], axis=1)
+    w = ((t >= 1.0) & (t <= 3.0)).astype(float)
+
+    def check_sym(mod, expected):
+        r_ab = _spectral(tmp_path, base, mod)
+        r_ba = _spectral(tmp_path, mod, base)
+        a_ab = [d["aspect"] for d in r_ab["diagnoses"]]
+        a_ba = [d["aspect"] for d in r_ba["diagnoses"]]
+        assert a_ab == a_ba, (a_ab, a_ba)
+        assert any(a in expected for a in a_ab), (a_ab, expected)
+
+    # 1. Timing delay (200 ms on v1)
+    d = int(0.2 * SR)
+    check_sym(
+        np.stack([v1 * (1 - w) + np.concatenate([np.zeros(d), v1[:-d]]) * w + v2] * 2, axis=1), ("rhythm",)
+    )
+    # 2. Resonance boost at 1500 Hz on v2
+    v2_eq = _peaking(v2, 1500.0, 8.0, 14.0)
+    check_sym(np.stack([v1 + v2 * (1 - w) + v2_eq * w] * 2, axis=1), ("timbre",))
+    # 3. Mute v2
+    check_sym(np.stack([v1 + v2 * (1 - w)] * 2, axis=1), ("texture",))
+    # 4. Uniform dynamics +6 dB
+    check_sym(base * (1.0 + w)[:, None], ("dynamics",))
+    # 5. Stereo pan
+    check_sym(np.stack([v1 + v2 * (1.0 + 0.6 * w), v1 + v2 * (1.0 - 0.6 * w)], axis=1), ("space",))
+
+
+def test_diagnostic_audio_transforms_and_mushra_anchor(tmp_path):
+    t = np.arange(int(SR * 2.0)) / SR
+    a_sig = np.stack([0.2 * np.sin(2 * np.pi * 440 * t) + 0.15 * np.sin(2 * np.pi * 6000 * t)] * 2, axis=1)
+    b_sig = a_sig.copy()
+    b_sig[:, 0] += 0.05 * np.sin(2 * np.pi * 1500 * t)
+    pa = _id(write_wav(tmp_path / "a.wav", a_sig, SR), "A", "before")
+    pb = _id(write_wav(tmp_path / "b.wav", b_sig, SR), "B", "after")
+    cache = tmp_path / "cache"
+
+    tr_res, gain_db = audio.diagnostic_residual(pa, pb, 0.0, (0.2, 1.5), cache)
+    assert Path(tr_res.path).is_file() and gain_db > 0
+    tr_band, _ = audio.diagnostic_band_isolate(pb, (0.2, 1.5), 1200.0, 1800.0, cache)
+    assert Path(tr_band.path).is_file()
+    tr_side, _ = audio.diagnostic_mid_side(pb, (0.2, 1.5), "side", cache)
+    assert tr_side.channels == 1
+    tr_slow = audio.diagnostic_time_stretch(pa, (0.2, 1.2), 0.5, cache)
+    assert tr_slow.duration_s == pytest.approx(2.0, abs=0.15)
+    tr_anc = audio.diagnostic_mushra_anchor(pa, (0.0, 1.5), cache, cutoff_hz=3500.0)
+    anc_arr, _ = sf.read(tr_anc.path, dtype="float64", always_2d=True)
+    sp = np.abs(np.fft.rfft(anc_arr[:, 0] * np.hanning(anc_arr.shape[0]))) ** 2
+    fr = np.fft.rfftfreq(anc_arr.shape[0], 1.0 / SR)
+    p440 = sp[(fr >= 400) & (fr <= 480)].sum()
+    p6k = sp[(fr >= 5800) & (fr <= 6200)].sum()
+    assert 10 * np.log10(max(p6k, 1e-30) / max(p440, 1e-30)) < -20.0
+
+
+def test_acoustic_profile_and_stl_monitor(tmp_path):
+    from agent_listening.evidence import BriefLocus, Protection
+
+    t = np.arange(int(SR * 4.0)) / SR
+    a_sig = np.stack([0.2 * np.sin(2 * np.pi * 220 * t) + 0.15 * np.sin(2 * np.pi * 440 * t)] * 2, axis=1)
+    b_sig = a_sig.copy()
+    b_sig[int(2.5 * SR) : int(3.5 * SR)] *= 3.0
+    ia = _id(write_wav(tmp_path / "a.wav", a_sig, SR), "A", "before")
+    ib = _id(write_wav(tmp_path / "b.wav", b_sig, SR), "B", "subject")
+    prof = audio.acoustic_profile(ia)
+    assert prof.result["available"] is True
+    assert abs(prof.result["tuning_and_beating"]["opening_octave_err_cents"]["mid_to_high"]) < 5.0
+
+    diff = audio.signal_difference(ia, ib)
+    prots = (
+        Protection("p_ok", "opening preserved", (BriefLocus(0.2, 1.5),)),
+        Protection("p_bad", "late section preserved", (BriefLocus(2.5, 3.5),)),
+    )
+    stl_m = audio.monitor_protect_stl(prots, subject=ib, before=ia, diff_measurement=diff)
+    by_id = {p["id"]: p for p in stl_m.result["protections"]}
+    assert by_id["p_ok"]["satisfied"] is True and by_id["p_ok"]["robustness_db"] > 0
+    assert by_id["p_bad"]["satisfied"] is False and by_id["p_bad"]["robustness_db"] < 0
+
+
+def test_delta_debug_stems_isolates_single_and_detects_bus(tmp_path):
+    t = np.arange(int(SR * 3.0)) / SR
+    s1 = np.stack([0.18 * np.sin(2 * np.pi * 150 * t)] * 2, axis=1)
+    s2 = np.stack([0.18 * np.sin(2 * np.pi * 370 * t)] * 2, axis=1)
+    s3 = np.stack([0.18 * np.sin(2 * np.pi * 880 * t)] * 2, axis=1)
+    s2_b = s2.copy()
+    s2_b[int(0.8 * SR) : int(2.2 * SR)] *= 0.1
+    files = {}
+    for k, arr in (
+        ("s1a", s1),
+        ("s1b", s1),
+        ("s2a", s2),
+        ("s2b", s2_b),
+        ("s3a", s3),
+        ("s3b", s3),
+        ("ma", s1 + s2 + s3),
+        ("mb", s1 + s2_b + s3),
+    ):
+        files[k] = _id(write_wav(tmp_path / f"{k}.wav", arr, SR), k, "before")
+    dd = audio.delta_debug_stems(
+        files["ma"],
+        files["mb"],
+        [
+            ("low", files["s1a"], files["s1b"]),
+            ("mid", files["s2a"], files["s2b"]),
+            ("high", files["s3a"], files["s3b"]),
+        ],
+    )
+    assert dd.result["culprit_stems"] == ["mid"]
+    assert set(dd.result["unchanged_stems"]) == {"low", "high"}
+    assert dd.result["residual_bus_unexplained_db"] < -50.0

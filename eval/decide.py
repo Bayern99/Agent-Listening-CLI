@@ -20,6 +20,7 @@ import os
 import subprocess
 import sys
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent))
@@ -203,6 +204,7 @@ def run(
     caller_api: str,
     repeats: int = reg.REPEATS,
     conditions: tuple[str, ...] = CONDITIONS,
+    jobs: int = 1,
 ) -> dict:
     if (out_dir / "decisions.jsonl").exists():
         raise FileExistsError(out_dir / "decisions.jsonl")
@@ -211,17 +213,32 @@ def run(
     manifest = reg.preflight(out_dir, cli, gemini_api, caller_api, repeats)
     manifest["conditions"] = list(conditions)
     (out_dir / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
+    tasks = [
+        (name, kind, condition, repeat, out_dir / "audio" / f"{name}.{kind}.wav")
+        for name in ds.SCENARIOS
+        for kind in RENDERS
+        for condition in conditions
+        for repeat in range(repeats)
+    ]
+
+    def _run_one(item: tuple[str, str, str, int, Path]) -> dict:
+        name, kind, condition, repeat, audio = item
+        return decide(name, kind, condition, repeat, audio, cli, gemini_api, caller_api)
+
     records = []
     with (out_dir / "decisions.jsonl").open("x", encoding="utf-8") as log:
-        for name in ds.SCENARIOS:
-            for kind in RENDERS:
-                audio = out_dir / "audio" / f"{name}.{kind}.wav"
-                for condition in conditions:
-                    for repeat in range(repeats):
-                        record = decide(name, kind, condition, repeat, audio, cli, gemini_api, caller_api)
-                        records.append(record)
-                        log.write(json.dumps(record, ensure_ascii=False) + "\n")
-                        log.flush()
+        if jobs <= 1:
+            stream = (_run_one(item) for item in tasks)
+            for record in stream:
+                records.append(record)
+                log.write(json.dumps(record, ensure_ascii=False) + "\n")
+                log.flush()
+        else:
+            with ThreadPoolExecutor(max_workers=jobs) as pool:
+                for record in pool.map(_run_one, tasks):
+                    records.append(record)
+                    log.write(json.dumps(record, ensure_ascii=False) + "\n")
+                    log.flush()
     report = decision_score.score(records, ds.answer_keys())
     report["manifest"] = manifest
     report["calibration"] = reg.calibrate(records, reg.load())
@@ -237,10 +254,11 @@ def main() -> None:
     parser.add_argument("--gemini-api", default=configured, help="provider executable passed to the CLI")
     parser.add_argument("--caller-api", default="gemini-api", help="provider executable for the caller agent")
     parser.add_argument("--only", choices=CONDITIONS, help="run one condition, e.g. source for calibration")
+    parser.add_argument("--jobs", type=int, default=1, help="concurrent decision trials (default: 1)")
     args = parser.parse_args()
     conditions = (args.only,) if args.only else CONDITIONS
     out_dir = EVAL_DIR / "runs" / args.run
-    report = run(out_dir, args.cli, args.gemini_api, args.caller_api, conditions=conditions)
+    report = run(out_dir, args.cli, args.gemini_api, args.caller_api, conditions=conditions, jobs=args.jobs)
     print(json.dumps(report, indent=2))
 
 

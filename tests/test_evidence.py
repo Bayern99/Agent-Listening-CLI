@@ -1005,3 +1005,269 @@ def test_difference_check_spectral_decision_table():
         measurement_id="m2",
     )
     assert out[0].status == "unchecked"  # waveform global -> n/a as before
+
+
+# --- hard interception screening, STL robustness, and Hypothesis adversarial properties ---
+
+
+def test_filter_order_consistent_and_constants():
+    assert evidence.MUSHRA_CHECK == "mushra-calibration"
+    assert evidence.STL_CHECK == "stl-protect"
+    c_pass = evidence.make_claim(
+        id="c0",
+        origin="model",
+        text="pitch changed",
+        aspect="pitch",
+        scale="event",
+        loci=[Locus("A", 1.0, 2.0)],
+        relation="differs",
+        basis="audio",
+        confidence="high",
+        checks=[Check(evidence.ORDER_CHECK, "pass", "ok")],
+    )
+    c_fail = evidence.make_claim(
+        id="c1",
+        origin="model",
+        text="hallucinated",
+        aspect="timbre",
+        scale="event",
+        loci=[Locus("A", 1.0, 2.0)],
+        relation="differs",
+        basis="audio",
+        confidence="high",
+        checks=[Check(evidence.ORDER_CHECK, "fail", "missing")],
+    )
+    c_same = evidence.make_claim(
+        id="c2",
+        origin="model",
+        text="same",
+        aspect="timbre",
+        scale="work",
+        loci=[Locus("A", 0.0, 5.0)],
+        relation="unchanged",
+        basis="audio",
+        confidence="high",
+        checks=[Check(evidence.ORDER_CHECK, "fail", "irrelevant")],
+    )
+    c_meas = evidence.make_claim(
+        id="m0",
+        origin="measurement",
+        text="measured",
+        aspect="pitch",
+        scale="event",
+        loci=[Locus("A", 1.0, 2.0)],
+        relation="differs",
+        basis="audio",
+        confidence="high",
+        checks=[Check(evidence.ORDER_CHECK, "fail", "non-model")],
+    )
+    kept, intercepted = evidence.filter_order_consistent([c_pass, c_fail, c_same, c_meas])
+    assert [c.id for c in kept] == ["c0", "c2", "m0"]
+    assert [c.id for c in intercepted] == ["c1"]
+
+
+def test_apply_mushra_screen_pass_and_hard_intercept():
+    m_claim = evidence.make_claim(
+        id="c0",
+        origin="model",
+        text="change",
+        aspect="timbre",
+        scale="event",
+        loci=[Locus("A", 1.0, 2.0)],
+        relation="differs",
+        basis="audio",
+        confidence="high",
+    )
+    d_claim = evidence.make_claim(
+        id="m0",
+        origin="measurement",
+        text="measured",
+        aspect="timbre",
+        scale="event",
+        loci=[Locus("A", 1.0, 2.0)],
+        relation="differs",
+        basis="audio",
+        confidence="high",
+    )
+    kept, dropped = evidence.apply_mushra_screen(
+        [d_claim, m_claim], hidden_ref_ok=True, hidden_anchor_ok=True, detail="ok", measurement_id="m2"
+    )
+    assert len(kept) == 2 and dropped == ()
+    assert kept[0] == d_claim
+    assert kept[1].checks[-1] == Check(evidence.MUSHRA_CHECK, "pass", "ok", "m2")
+
+    for ref_ok, anc_ok in ((False, True), (True, False), (False, False)):
+        kept2, dropped2 = evidence.apply_mushra_screen(
+            [d_claim, m_claim],
+            hidden_ref_ok=ref_ok,
+            hidden_anchor_ok=anc_ok,
+            detail="bad",
+            measurement_id="m2",
+        )
+        assert kept2 == (d_claim,)
+        assert len(dropped2) == 1
+        assert dropped2[0].checks[-1] == Check(evidence.MUSHRA_CHECK, "fail", "bad", "m2")
+
+
+def test_stl_robustness_exact_and_boundaries():
+    windows = [(0.0, 0.2, 1.0), (0.2, 0.4, 2.5), (0.4, 0.6, 4.0)]
+    r_ok = evidence.stl_robustness(windows, 0.0, 0.35, 3.0)
+    assert r_ok == {"satisfied": True, "robustness": 0.5, "worst_t": 0.2, "worst_value": 2.5, "samples": 2}
+    r_touch = evidence.stl_robustness(windows, 0.2, 0.35, 3.5)
+    assert r_touch == {"satisfied": True, "robustness": 1.0, "worst_t": 0.2, "worst_value": 2.5, "samples": 1}
+    r_tiny_neg = evidence.stl_robustness([(0.0, 0.2, 3.00001)], 0.0, 0.2, 3.0)
+    assert r_tiny_neg["satisfied"] is False and r_tiny_neg["robustness"] == -0.001
+    r_bad = evidence.stl_robustness(windows, 0.0, 0.6, 3.0, upper_bound=True)
+    assert r_bad == {"satisfied": False, "robustness": -1.0, "worst_t": 0.4, "worst_value": 4.0, "samples": 3}
+    r_low = evidence.stl_robustness(windows, 0.0, 0.6, 1.5, upper_bound=False)
+    assert r_low == {"satisfied": False, "robustness": -0.5, "worst_t": 0.0, "worst_value": 1.0, "samples": 3}
+    r_low_ok = evidence.stl_robustness(windows, 0.25, 0.6, 2.0, upper_bound=False)
+    assert r_low_ok == {
+        "satisfied": True,
+        "robustness": 0.5,
+        "worst_t": 0.2,
+        "worst_value": 2.5,
+        "samples": 2,
+    }
+    r_empty = evidence.stl_robustness(windows, 5.0, 6.0, 3.0, upper_bound=True)
+    assert r_empty == {
+        "satisfied": False,
+        "robustness": 0.0,
+        "worst_t": None,
+        "worst_value": None,
+        "samples": 0,
+    }
+    r_eq = evidence.stl_robustness([(1.0, 1.0, 2.0)], 1.0, 1.0, 2.0, upper_bound=True)
+    assert r_eq["satisfied"] is True and r_eq["samples"] == 1 and r_eq["robustness"] == 0.0
+    with pytest.raises(ContractError):
+        evidence.stl_robustness(windows, -0.1, 1.0, 3.0)
+    with pytest.raises(ContractError):
+        evidence.stl_robustness(windows, 2.0, 1.0, 3.0)
+
+
+@given(
+    st.floats(min_value=0.0, max_value=20.0, allow_nan=False, allow_infinity=False),
+    st.floats(min_value=0.1, max_value=10.0, allow_nan=False, allow_infinity=False),
+    st.floats(min_value=0.0, max_value=20.0, allow_nan=False, allow_infinity=False),
+    st.floats(min_value=0.1, max_value=5.0, allow_nan=False, allow_infinity=False),
+)
+def test_adversarial_no_differs_survives_outside_tolerance(loc_s, loc_d, reg_s, reg_d):
+    """Adversarial property: differs-claim strictly outside tolerance_s is always contradicted."""
+    loc_e = loc_s + loc_d
+    reg_e = reg_s + reg_d
+    if (
+        reg_e < loc_s - evidence.DIFFERENCE_TOLERANCE_S - 0.01
+        or reg_s > loc_e + evidence.DIFFERENCE_TOLERANCE_S + 0.01
+    ):
+        claim = _diff_claim("differs", loc_s, loc_e)
+        out = evidence.apply_difference_check(
+            [claim],
+            regions={"A": [(reg_s, reg_e)]},
+            global_change=False,
+            spectral_regions={"A": [(reg_s, reg_e)]},
+            spectral_global=False,
+            measurement_id="m2",
+        )
+        assert out[0].status == "contradicted"
+
+
+@given(
+    st.floats(min_value=0.0, max_value=20.0, allow_nan=False, allow_infinity=False),
+    st.floats(min_value=0.6, max_value=10.0, allow_nan=False, allow_infinity=False),
+)
+def test_adversarial_unchanged_over_spectral_edit_always_contradicted(start, dur):
+    """Adversarial property: unchanged overlapping >0.5s spectral region is always contradicted."""
+    claim = _diff_claim("unchanged", start, start + dur)
+    out = evidence.apply_difference_check(
+        [claim],
+        regions={"A": [(0.0, 30.0)]},
+        global_change=True,
+        spectral_regions={"A": [(start, start + dur)]},
+        spectral_global=True,
+        measurement_id="m2",
+    )
+    assert out[0].status == "contradicted"
+
+
+@given(
+    st.lists(
+        st.tuples(
+            st.sampled_from(evidence.ASPECTS),
+            st.floats(min_value=0.0, max_value=10.0, allow_nan=False, allow_infinity=False),
+            st.floats(min_value=0.1, max_value=5.0, allow_nan=False, allow_infinity=False),
+        ),
+        min_size=1,
+        max_size=6,
+    ),
+    st.lists(
+        st.tuples(
+            st.sampled_from(evidence.ASPECTS),
+            st.floats(min_value=0.0, max_value=10.0, allow_nan=False, allow_infinity=False),
+            st.floats(min_value=0.1, max_value=5.0, allow_nan=False, allow_infinity=False),
+        ),
+        max_size=6,
+    ),
+)
+def test_adversarial_order_gate_zero_inconsistent_differs(first_spec, second_spec):
+    """Adversarial property: filter_order_consistent leaves 0 failed model differs-claims."""
+    c1 = [
+        evidence.make_claim(
+            id=f"c{i}",
+            origin="model",
+            text="t",
+            aspect=asp,
+            scale="event",
+            loci=[Locus("A", s, s + d)],
+            relation="differs",
+            basis="audio",
+            confidence="high",
+        )
+        for i, (asp, s, d) in enumerate(first_spec)
+    ]
+    c2 = [
+        evidence.make_claim(
+            id=f"k{i}",
+            origin="model",
+            text="t",
+            aspect=asp,
+            scale="event",
+            loci=[Locus("A", s, s + d)],
+            relation="differs",
+            basis="audio",
+            confidence="high",
+        )
+        for i, (asp, s, d) in enumerate(second_spec)
+    ]
+    f1, f2 = evidence.apply_order_check(c1, c2)
+    kept, _ = evidence.filter_order_consistent((*f1, *f2))
+    assert not any(
+        c.origin == "model"
+        and c.relation == "differs"
+        and any(ch.name == evidence.ORDER_CHECK and ch.result == "fail" for ch in c.checks)
+        for c in kept
+    )
+
+
+@given(
+    st.lists(
+        st.tuples(
+            st.floats(min_value=0.0, max_value=10.0, allow_nan=False, allow_infinity=False),
+            st.floats(min_value=-10.0, max_value=30.0, allow_nan=False, allow_infinity=False),
+        ),
+        min_size=1,
+        max_size=20,
+    ),
+    st.floats(min_value=-5.0, max_value=25.0, allow_nan=False, allow_infinity=False),
+    st.booleans(),
+)
+def test_adversarial_stl_monotonicity_and_sign(samples, threshold, upper):
+    """Adversarial property: STL robustness is monotone in threshold and sign matches satisfied."""
+    windows = [(t, t + 0.2, v) for t, v in samples]
+    r1 = evidence.stl_robustness(windows, 0.0, 11.0, threshold, upper_bound=upper)
+    r2 = evidence.stl_robustness(windows, 0.0, 11.0, threshold + 2.0, upper_bound=upper)
+    assert r1["samples"] == len(windows)
+    assert r1["satisfied"] == (r1["robustness"] >= 0.0)
+    if upper:
+        assert r2["robustness"] >= r1["robustness"] - 1e-3
+    else:
+        assert r2["robustness"] <= r1["robustness"] + 1e-3

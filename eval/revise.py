@@ -174,7 +174,9 @@ def main() -> None:
     out_dir = EVAL_DIR / "runs" / args.run
     out_dir.mkdir(parents=True, exist_ok=True)
     env = dict(os.environ)
-    env["GEMINI_API_KEY"] = Path(os.environ["AGENT_LISTENING_EVAL_KEY_FILE"]).read_text().strip()
+    key_file = os.environ.get("AGENT_LISTENING_EVAL_KEY_FILE")
+    if key_file:
+        env["GEMINI_API_KEY"] = Path(key_file).read_text().strip()
 
     prepared = {}
     controls: dict[str, dict] = {}

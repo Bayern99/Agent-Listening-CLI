@@ -64,6 +64,8 @@ LOCUS_CHECK = "locus-in-range"
 IDENTITY_CHECK = "pcm-identity"
 DIFFERENCE_CHECK = "signal-difference"
 ORDER_CHECK = "order-consistency"
+MUSHRA_CHECK = "mushra-calibration"
+STL_CHECK = "stl-protect"
 
 DETERMINISTIC_CHECKS = (IDENTITY_CHECK, DIFFERENCE_CHECK)
 
@@ -768,6 +770,95 @@ def apply_order_check(
         return Check(ORDER_CHECK, "fail", "no matching differs-claim in counterbalanced run")
 
     return _map_claims(first, lambda c: stable(c, second)), _map_claims(second, lambda c: stable(c, first))
+
+
+def filter_order_consistent(
+    claims: Sequence[Claim],
+) -> tuple[tuple[Claim, ...], tuple[Claim, ...]]:
+    """Hard-intercept model differs-claims that failed order-consistency."""
+    kept: list[Claim] = []
+    intercepted: list[Claim] = []
+    for claim in claims:
+        failed_order = (
+            claim.origin == "model"
+            and claim.relation == "differs"
+            and any(c.name == ORDER_CHECK and c.result == "fail" for c in claim.checks)
+        )
+        if failed_order:
+            intercepted.append(claim)
+        else:
+            kept.append(claim)
+    return tuple(kept), tuple(intercepted)
+
+
+def apply_mushra_screen(
+    claims: Sequence[Claim],
+    *,
+    hidden_ref_ok: bool,
+    hidden_anchor_ok: bool,
+    detail: str,
+    measurement_id: str | None = None,
+) -> tuple[tuple[Claim, ...], tuple[Claim, ...]]:
+    """Hard-intercept model claims when MUSHRA hidden-reference or anchor screening fails."""
+    passed = hidden_ref_ok and hidden_anchor_ok
+    result = "pass" if passed else "fail"
+    screen = Check(MUSHRA_CHECK, result, detail, measurement_id)
+    kept: list[Claim] = []
+    intercepted: list[Claim] = []
+    for claim in claims:
+        if claim.origin != "model":
+            kept.append(claim)
+            continue
+        tagged = _with_check(claim, screen)
+        if passed:
+            kept.append(tagged)
+        else:
+            intercepted.append(tagged)
+    return tuple(kept), tuple(intercepted)
+
+
+def stl_robustness(
+    windows: Sequence[tuple[float, float, float]],
+    start: float,
+    end: float,
+    threshold: float,
+    *,
+    upper_bound: bool = True,
+) -> dict[str, Any]:
+    """Signal Temporal Logic quantitative robustness for G_[start, end](v <= threshold or v >= threshold)."""
+    if end < start or start < 0:
+        raise ContractError("STL monitor interval must satisfy 0 <= start <= end")
+    overlapping = [
+        (w_start, w_end, val)
+        for w_start, w_end, val in windows
+        if w_end >= start and w_start <= end and (w_end > start or start == end)
+    ]
+    if not overlapping:
+        return {
+            "satisfied": False,
+            "robustness": 0.0,
+            "worst_t": None,
+            "worst_value": None,
+            "samples": 0,
+        }
+    margins = [
+        ((threshold - val) if upper_bound else (val - threshold), w_start, val)
+        for w_start, _, val in overlapping
+    ]
+    worst_margin, worst_t, worst_val = min(margins, key=lambda item: item[0])
+    satisfied = worst_margin >= 0.0
+    rounded_margin = round(worst_margin, 3)
+    if not satisfied and rounded_margin >= 0.0:
+        rounded_margin = -0.001
+    elif rounded_margin == 0.0:
+        rounded_margin = 0.0
+    return {
+        "satisfied": satisfied,
+        "robustness": rounded_margin,
+        "worst_t": round(worst_t, 3),
+        "worst_value": round(worst_val, 3),
+        "samples": len(overlapping),
+    }
 
 
 def _round_floats(value: object) -> object:

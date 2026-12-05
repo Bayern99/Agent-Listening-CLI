@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 from collections.abc import Callable, Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
@@ -46,6 +47,10 @@ LIM_DIFF_UNAVAILABLE = "DIFFERENCE_CHECK_UNAVAILABLE"
 LIM_DRY_RUN = "DRY_RUN_NO_MODEL_CALL"
 LIM_FOLLOW_UP = "MEASUREMENT_GUIDED_FOLLOW_UP"
 LIM_GOAL_BLIND = "GOAL_BLIND_LISTENING"
+LIM_DETERMINISTIC = "DETERMINISTIC_PRE_SCREEN_NO_MODEL_CALL"
+LIM_ORDER_INTERCEPTED = "ORDER_INCONSISTENT_INTERCEPTED"
+LIM_MUSHRA_FAILED = "MUSHRA_CALIBRATION_FAILED"
+PROBE_MODES = ("auto", "always", "never")
 
 
 class UsageError(Exception):
@@ -274,6 +279,364 @@ def _listen_or_dry(
     )
 
 
+def _profile_claims(
+    profile: Measurement, input_label: str, duration_s: float, *, id_prefix: str = "m"
+) -> tuple[evidence.Claim, ...]:
+    """Derive goal-blind, culture-neutral deterministic measurement claims from acoustic_profile."""
+    res = profile.result
+    if not res.get("available"):
+        return ()
+    out: list[evidence.Claim] = []
+    span_end = max(0.0, duration_s)
+    whole = (evidence.Locus(input=input_label, start=0.0, end=span_end),)
+    chk = (
+        evidence.Check(
+            name=evidence.LOCUS_CHECK,
+            result="pass",
+            detail="deterministic signal measurement over input",
+            measurement=profile.id,
+        ),
+    )
+
+    def add(aspect: str, scale: str, text: str, loci: Sequence[evidence.Locus] = whole) -> None:
+        out.append(
+            evidence.make_claim(
+                id=f"{id_prefix}{len(out)}",
+                origin="measurement",
+                text=text,
+                aspect=aspect,
+                scale=scale,
+                loci=loci,
+                relation=None,
+                basis="audio",
+                confidence="high",
+                checks=chk,
+            )
+        )
+
+    # 1. Register and stereo entry order
+    c_ent = res.get("coarse_register_entries_s")
+    st_info = res.get("stereo")
+    if isinstance(c_ent, Mapping):
+        lo_t, mid_t, hi_t = c_ent.get("low"), c_ent.get("mid"), c_ent.get("high")
+        valid_ts = [float(t) for t in (lo_t, mid_t, hi_t) if isinstance(t, (int, float))]
+        spread = (max(valid_ts) - min(valid_ts)) if len(valid_ts) >= 2 else 0.0
+        st_note = ""
+        if isinstance(st_info, Mapping) and st_info.get("available"):
+            z_ent = st_info.get("zone_entries_s")
+            if isinstance(z_ent, Mapping) and z_ent:
+                st_note = f"; stereo zone entries: {dict(z_ent)}"
+        if spread >= 1.0:
+            order_desc = f"staggered sequential voice entries (spread {spread:.2f} s)"
+        else:
+            order_desc = f"simultaneous register entries (spread {spread:.2f} s; no staggered canon entries)"
+        add(
+            "texture",
+            "phrase",
+            f"Measured register entry times: low={lo_t} s, mid={mid_t} s, high={hi_t} s — "
+            f"{order_desc}{st_note}.",
+        )
+
+    # 2. Register balance and opening-voice prominence
+    hi_bal = res.get("high_vs_lower_db")
+    jump_db = res.get("opening_to_middle_jump_db")
+    reg_lvls = res.get("register_levels_db")
+    if isinstance(hi_bal, (int, float)) and isinstance(jump_db, (int, float)):
+        if hi_bal <= 4.0 and jump_db >= 6.0:
+            bal_desc = (
+                "opening upper voice is buried beneath louder lower/mid voices "
+                f"(high-vs-lower {hi_bal:+.1f} dB, full-texture level jump {jump_db:+.1f} dB)"
+            )
+        elif hi_bal >= 7.0:
+            bal_desc = (
+                "upper register stays clearly prominent in front of lower/mid registers "
+                f"(high-vs-lower {hi_bal:+.1f} dB, full-texture jump {jump_db:+.1f} dB)"
+            )
+        else:
+            bal_desc = (
+                f"register balance high-vs-lower {hi_bal:+.1f} dB, "
+                f"opening-to-middle level jump {jump_db:+.1f} dB"
+            )
+        add("dynamics", "work", f"Measured loudness balance: {bal_desc}; register levels dBFS={reg_lvls}.")
+
+    # 3. Opening note attack rise time
+    rise_ms = res.get("opening_attack_rise_ms")
+    if isinstance(rise_ms, (int, float)):
+        if rise_ms <= 20.0:
+            att_desc = f"hard percussive strike onset (10%-90% attack rise time {rise_ms:.1f} ms)"
+        elif rise_ms >= 35.0:
+            att_desc = (
+                f"gentle gradual swell onset without a hard strike "
+                f"(10%-90% attack rise time {rise_ms:.1f} ms)"
+            )
+        else:
+            att_desc = f"moderate note onset (10%-90% attack rise time {rise_ms:.1f} ms)"
+        add(
+            "articulation",
+            "event",
+            f"Measured opening note envelope: {att_desc}.",
+            loci=(evidence.Locus(input=input_label, start=0.0, end=min(span_end, 3.0)),),
+        )
+
+    # 4. Stationary narrowband resonance prominence
+    sr_info = res.get("stationary_resonance")
+    if isinstance(sr_info, Mapping):
+        prom = float(sr_info.get("prominence_db") or 0.0)
+        freq = float(sr_info.get("freq_hz") or 0.0)
+        ch = str(sr_info.get("channel") or "mono")
+        frac = float(sr_info.get("high_band_fraction") or 0.0)
+        if prom >= 8.0:
+            res_desc = (
+                f"strong stationary narrowband whistling resonance peak detected "
+                f"(+{prom:.1f} dB two-sided prominence near {freq:.0f} Hz in {ch}, "
+                f"{frac:.0%} of energy above 1 kHz)"
+            )
+        else:
+            res_desc = (
+                "no stationary narrowband whistling resonance peak detected above 1 kHz "
+                f"(max two-sided prominence {prom:.1f} dB; smooth upper spectral rolloff)"
+            )
+        add("timbre", "work", f"Measured narrowband spectral resonance: {res_desc}.")
+
+    # 5. Cross-register tuning alignment, pitch contour, and beating
+    tb = res.get("tuning_and_beating")
+    if isinstance(tb, Mapping):
+        cr = tb.get("cross_register_cents")
+        oct_err = tb.get("opening_octave_err_cents")
+        contour = tb.get("pitch_contour")
+        rough = float(tb.get("roughness") or 0.0)
+        beat = float(tb.get("beating_mod_p90") or 0.0)
+        max_detune = 0.0
+        detail_parts: list[str] = []
+        if isinstance(cr, Mapping):
+            lm = abs(float(cr.get("low_mid") or 0.0))
+            lh = abs(float(cr.get("low_high") or 0.0))
+            mh = abs(float(cr.get("mid_high") or 0.0))
+            lm_c = float(cr.get("low_mid_corr") or 0.0)
+            lh_c = float(cr.get("low_high_corr") or 0.0)
+            mh_c = float(cr.get("mid_high_corr") or 0.0)
+            pairs = [(lm, lm_c), (lh, lh_c), (mh, mh_c)]
+            supported = [off for off, corr in pairs if corr >= 0.45]
+            strong_det = [off for off, corr in pairs if corr >= 0.45 and off >= 25.0]
+            if len(strong_det) >= 2:
+                max_detune = max(strong_det)
+            elif any(corr >= 0.65 and off >= 35.0 for off, corr in pairs):
+                max_detune = max(off for off, corr in pairs if corr >= 0.65 and off >= 35.0)
+            elif supported:
+                # Require triangle-consistency before flagging moderate offset from one noisy pair
+                max_detune = sorted(supported)[len(supported) // 2]
+            detail_parts.append(
+                f"octave-folded cross-register offset low-high={cr.get('low_high')}c, "
+                f"mid-high={cr.get('mid_high')}c, low-mid={cr.get('low_mid')}c"
+            )
+        if isinstance(oct_err, Mapping):
+            for k_e in ("low_to_mid", "mid_to_high"):
+                v_e = oct_err.get(k_e)
+                if isinstance(v_e, (int, float)) and abs(float(v_e)) <= 120.0:
+                    detail_parts.append(f"opening {k_e} octave offset={v_e:+.1f}c")
+        if isinstance(contour, Mapping) and contour.get("drift_semitones") is not None:
+            detail_parts.append(
+                f"upper-register start-to-end pitch drift={contour.get('drift_semitones')} semitones "
+                f"({contour.get('start_hz')} Hz -> {contour.get('end_hz')} Hz)"
+            )
+        if max_detune >= 30.0:
+            tune_verdict = (
+                f"clear cross-register out-of-tune detuning detected (~{max_detune:.0f} cents offset)"
+            )
+        elif max_detune <= 15.0:
+            tune_verdict = "voices mutually aligned in tune across registers (offset within 15 cents)"
+        else:
+            tune_verdict = f"moderate cross-register pitch offset (~{max_detune:.0f} cents)"
+        add(
+            "tuning",
+            "work",
+            f"Measured tuning and beating: {tune_verdict} ({'; '.join(detail_parts)}; "
+            f"roughness={rough:.3f}, 3.5-25 Hz beating mod={beat:.3f}).",
+        )
+
+    return tuple(out)
+
+
+def _stl_claims(
+    stl_m: Measurement, subject_label: str, *, id_prefix: str = "stl_"
+) -> tuple[evidence.Claim, ...]:
+    """Convert quantitative STL protection monitoring results into deterministic measurement claims."""
+    out: list[evidence.Claim] = []
+    prots = stl_m.result.get("protections")
+    if not isinstance(prots, list):
+        return ()
+    for item in prots:
+        if not isinstance(item, Mapping) or not item.get("loci_monitored"):
+            continue
+        pid = str(item.get("id") or "")
+        sat = bool(item.get("satisfied"))
+        rho = float(item.get("robustness_db") or 0.0)
+        mode = str(item.get("mode") or "")
+        raw_loci = item.get("loci") or []
+        loci = tuple(
+            evidence.Locus(
+                input=subject_label,
+                start=float(loc["start"]),
+                end=float(loc["end"]),
+                voice=loc.get("voice") if isinstance(loc.get("voice"), str) else None,
+            )
+            for loc in raw_loci
+            if isinstance(loc, Mapping)
+        )
+        if not loci:
+            continue
+        relation = (
+            "unchanged"
+            if (mode == "compare-change" and sat)
+            else ("differs" if mode == "compare-change" else None)
+        )
+        verdict_txt = "satisfied" if sat else "violated"
+        chk = evidence.Check(
+            name=evidence.STL_CHECK,
+            result="pass" if sat else "fail",
+            detail=f"STL protection {pid} {verdict_txt} (robustness {rho:+.2f} dB)",
+            measurement=stl_m.id,
+        )
+        out.append(
+            evidence.make_claim(
+                id=f"{id_prefix}{len(out)}",
+                origin="measurement",
+                text=(
+                    f"STL quantitative monitor for protected item {pid} ({mode}): {verdict_txt} "
+                    f"with robustness margin {rho:+.2f} dB."
+                ),
+                aspect="other",
+                scale="phrase",
+                loci=loci,
+                relation=relation,
+                basis="audio",
+                confidence="high",
+                checks=(chk,),
+            )
+        )
+    return tuple(out)
+
+
+def _diagnosis_claims(
+    diff: Measurement,
+    diff_id: str,
+    *,
+    counterbalance_aspects: Sequence[str] | None = None,
+    id_prefix: str = "m",
+) -> tuple[evidence.Claim, ...]:
+    """Convert deterministic psychoacoustic region diagnoses into measurement differs-claims."""
+    diags = diff.result.get("diagnoses")
+    if not isinstance(diags, list):
+        return ()
+    lag = float(diff.result.get("lag_s", 0.0))
+    out: list[evidence.Claim] = []
+    for idx, diag in enumerate(diags):
+        if not isinstance(diag, Mapping):
+            continue
+        start = float(diag["start"])
+        end = float(diag["end"])
+        aspect = str(diag.get("aspect") or "other")
+        if aspect not in evidence.ASPECTS:
+            aspect = "other"
+        conf = str(diag.get("confidence") or "medium")
+        if conf not in evidence.CONFIDENCES:
+            conf = "medium"
+        dur = max(0.0, end - start)
+        scale = "phrase" if dur >= 3.0 else "event"
+        kind = str(diag.get("change_kind") or "acoustic")
+        erb_m = float(diag.get("erb_margin_db") or 0.0)
+        loci = (
+            evidence.Locus(input="A", start=start, end=end),
+            evidence.Locus(input="B", start=max(0.0, start + lag), end=max(0.0, end + lag)),
+        )
+        checks: list[evidence.Check] = [
+            evidence.Check(
+                name=evidence.DIFFERENCE_CHECK,
+                result="pass",
+                detail=f"deterministic psychoacoustic diagnosis ({kind}, ERB margin {erb_m:.1f} dB)",
+                measurement=diff_id,
+            )
+        ]
+        if counterbalance_aspects is not None:
+            agrees = aspect in counterbalance_aspects
+            checks.append(
+                evidence.Check(
+                    name=evidence.ORDER_CHECK,
+                    result="pass" if agrees else "fail",
+                    detail=(
+                        "deterministic diagnosis reproduced identically under swapped B/A order"
+                        if agrees
+                        else "deterministic diagnosis differed under swapped B/A order"
+                    ),
+                )
+            )
+        out.append(
+            evidence.make_claim(
+                id=f"{id_prefix}{idx}",
+                origin="measurement",
+                text=str(diag.get("summary") or f"Measured {aspect} change ({start:.2f}-{end:.2f} s)."),
+                aspect=aspect,
+                scale=scale,
+                loci=loci,
+                relation="differs",
+                basis="audio",
+                confidence=conf,
+                checks=checks,
+            )
+        )
+    return tuple(out)
+
+
+def _stem_claims(stem_m: Measurement, *, id_prefix: str = "s") -> tuple[evidence.Claim, ...]:
+    """Convert gray-box stem Delta Debugging diagnoses into voice-attributed measurement claims."""
+    per_stem = stem_m.result.get("per_stem_diagnosis")
+    if not isinstance(per_stem, Mapping):
+        return ()
+    out: list[evidence.Claim] = []
+    for stem_name, info in per_stem.items():
+        if not isinstance(info, Mapping):
+            continue
+        for diag in info.get("diagnoses") or ():
+            if not isinstance(diag, Mapping):
+                continue
+            start, end = float(diag["start"]), float(diag["end"])
+            aspect = str(diag.get("aspect") or "other")
+            if aspect not in evidence.ASPECTS:
+                aspect = "other"
+            loci = (
+                evidence.Locus(input="A", start=start, end=end, voice=str(stem_name)),
+                evidence.Locus(input="B", start=start, end=end, voice=str(stem_name)),
+            )
+            chk = evidence.Check(
+                name=evidence.DIFFERENCE_CHECK,
+                result="pass",
+                detail=f"gray-box ddmin culprit stem {stem_name} ({diag.get('change_kind')})",
+                measurement=stem_m.id,
+            )
+            out.append(
+                evidence.make_claim(
+                    id=f"{id_prefix}{len(out)}",
+                    origin="measurement",
+                    text=f"Stem '{stem_name}': {diag.get('summary')}",
+                    aspect=aspect,
+                    scale="phrase" if (end - start) >= 3.0 else "event",
+                    loci=loci,
+                    relation="differs",
+                    basis="audio",
+                    confidence=str(diag.get("confidence") or "high"),
+                    checks=(chk,),
+                )
+            )
+    return tuple(out)
+
+
+def _compact_profile(profile: Measurement, offset_s: float) -> Mapping[str, object] | None:
+    if not profile.result.get("available"):
+        return None
+    raw = _clip_relative(profile.result, offset_s)
+    return raw if isinstance(raw, Mapping) else None
+
+
 def hear(
     audio_path: str,
     *,
@@ -286,8 +649,13 @@ def hear(
     focuses = {"A": focus} if focus is not None else {}
     transports = _transports(inputs, options, focuses)
     clips = {inp.label: _clip_info(inp, tr) for inp, tr in zip(inputs, transports, strict=True)}
+    profile = audio.acoustic_profile(inputs[0], focus)
+    prompt_m = _compact_profile(profile, transports[0].offset_s)
     built = prompts.build(
-        "hear", [_clip_view(inp, tr) for inp, tr in zip(inputs, transports, strict=True)], contexts=ctx_views
+        "hear",
+        [_clip_view(inp, tr) for inp, tr in zip(inputs, transports, strict=True)],
+        contexts=ctx_views,
+        measurements={"acoustic_profile": prompt_m} if prompt_m else None,
     )
     request = Request(
         question=None, focus=Focus(*focus) if focus else None, measures=(), counterbalance=False
@@ -299,7 +667,7 @@ def hear(
         brief=None,
         request=request,
         transports=transports,
-        measurements=(),
+        measurements=(profile,),
         clips=clips,
         built=built,
         options=options,
@@ -320,11 +688,14 @@ def ask(
     focuses = {"A": focus} if focus is not None else {}
     transports = _transports(inputs, options, focuses)
     clips = {inp.label: _clip_info(inp, tr) for inp, tr in zip(inputs, transports, strict=True)}
+    profile = audio.acoustic_profile(inputs[0], focus)
+    prompt_m = _compact_profile(profile, transports[0].offset_s)
     built = prompts.build(
         "ask",
         [_clip_view(inp, tr) for inp, tr in zip(inputs, transports, strict=True)],
         question=question,
         contexts=ctx_views,
+        measurements={"acoustic_profile": prompt_m} if prompt_m else None,
     )
     request = Request(
         question=question, focus=Focus(*focus) if focus else None, measures=(), counterbalance=False
@@ -336,7 +707,7 @@ def ask(
         brief=None,
         request=request,
         transports=transports,
-        measurements=(),
+        measurements=(profile,),
         clips=clips,
         built=built,
         options=options,
@@ -465,6 +836,260 @@ def _difference_regions(
     )
 
 
+def _collect_uncovered_regions(
+    diff: Measurement,
+    checked: Sequence[evidence.Claim],
+) -> list[dict[str, Any]]:
+    """Collect localized measured regions (waveform, spectral, ERB, stereo) uncovered by model claims."""
+    if not diff.result.get("available"):
+        return []
+    wf_global = bool(diff.result.get("global_change"))
+    raw_spec = diff.result.get("spectral")
+    spec: Mapping[str, Any] = raw_spec if isinstance(raw_spec, Mapping) else {}
+    raw_erb = diff.result.get("erb")
+    erb: Mapping[str, Any] = raw_erb if isinstance(raw_erb, Mapping) else {}
+    raw_stereo = diff.result.get("stereo")
+    stereo: Mapping[str, Any] = raw_stereo if isinstance(raw_stereo, Mapping) else {}
+    spec_global = bool(spec.get("global_change"))
+    erb_global = bool(erb.get("global_change"))
+    st_global = bool(stereo.get("global_change"))
+
+    raw_regions: list[dict[str, Any]] = []
+    if not wf_global:
+        for r in diff.result.get("regions", ()):
+            if isinstance(r, Mapping) and "only_in" not in r:
+                raw_regions.append(
+                    {
+                        "start": float(r["start"]),
+                        "end": float(r["end"]),
+                        "peak_db": float(r.get("peak_db", 0.0)),
+                        "source": "waveform",
+                    }
+                )
+    if spec.get("available") and not spec_global:
+        for r in spec.get("regions", ()):
+            if isinstance(r, Mapping):
+                raw_regions.append(
+                    {
+                        "start": float(r["start"]),
+                        "end": float(r["end"]),
+                        "peak_db": float(r.get("peak_db", 0.0)),
+                        "source": "spectral",
+                    }
+                )
+    if erb.get("available") and not erb_global:
+        for r in erb.get("regions", ()):
+            if isinstance(r, Mapping):
+                raw_regions.append(
+                    {
+                        "start": float(r["start"]),
+                        "end": float(r["end"]),
+                        "peak_db": float(r.get("peak_db", 0.0)),
+                        "source": "erb",
+                    }
+                )
+    if stereo.get("available") and not st_global:
+        for r in stereo.get("regions", ()):
+            if isinstance(r, Mapping):
+                raw_regions.append(
+                    {
+                        "start": float(r["start"]),
+                        "end": float(r["end"]),
+                        "peak_db": float(r.get("peak_db", 0.0)),
+                        "source": "stereo",
+                    }
+                )
+    if not raw_regions:
+        return []
+    # Merge overlapping candidate spans from different detectors while keeping peak score
+    raw_regions.sort(key=lambda r: (r["start"], r["end"]))
+    merged: list[dict[str, Any]] = [raw_regions[0]]
+    for reg in raw_regions[1:]:
+        prev = merged[-1]
+        if reg["start"] <= prev["end"] + 0.25:
+            merged[-1] = {
+                "start": prev["start"],
+                "end": max(prev["end"], reg["end"]),
+                "peak_db": max(prev["peak_db"], reg["peak_db"]),
+                "source": prev["source"],
+            }
+        else:
+            merged.append(reg)
+
+    tolerance = evidence.DIFFERENCE_TOLERANCE_S
+    uncovered = [
+        region
+        for region in merged
+        if not any(
+            c.origin == "model"
+            and c.relation == "differs"
+            and c.status == "consistent"
+            and any(
+                max(
+                    0.0,
+                    min(loc.end, region["end"] + tolerance) - max(loc.start, region["start"] - tolerance),
+                )
+                > 0
+                for loc in c.loci
+                if loc.input == "A"
+            )
+            for c in checked
+        )
+    ]
+    uncovered.sort(key=lambda r: (-float(r["peak_db"]), float(r["start"])))
+    return uncovered
+
+
+def _build_diagnostic_probe(
+    inputs: Sequence[Input],
+    diff: Measurement,
+    window_a: tuple[float, float],
+    window_b: tuple[float, float],
+    region: Mapping[str, Any],
+    options: Options,
+    *,
+    include_transforms: bool,
+    mushra: bool,
+) -> tuple[
+    list[prompts.ClipView],
+    list[evidence.Transport],
+    dict[str, ClipInfo],
+    tuple[str, ...],
+    tuple[str, str] | None,
+]:
+    """Build matched excerpts plus optional diagnostic audio transforms and MUSHRA blind anchors."""
+    tr_a = audio.transport(inputs[0], options.cache_dir, window_a)
+    tr_b = audio.transport(inputs[1], options.cache_dir, window_b)
+    views = [_clip_view(inputs[0], tr_a), _clip_view(inputs[1], tr_b)]
+    transports = [tr_a, tr_b]
+    clip_infos = {"A": _clip_info(inputs[0], tr_a), "B": _clip_info(inputs[1], tr_b)}
+
+    if include_transforms:
+        lag = float(diff.result.get("lag_s", 0.0))
+        try:
+            tr_res, _gain_db = audio.diagnostic_residual(
+                inputs[0], inputs[1], lag, window_a, options.cache_dir
+            )
+            views.append(
+                prompts.ClipView(
+                    label="RES",
+                    role="after",
+                    duration_s=tr_res.duration_s,
+                    offset_s=tr_res.offset_s,
+                    source_duration_s=inputs[1].format.duration_s,
+                    channels=tr_res.channels,
+                )
+            )
+            transports.append(tr_res)
+            clip_infos["RES"] = ClipInfo(
+                "RES", "B", tr_res.offset_s, tr_res.duration_s, inputs[1].format.duration_s
+            )
+        except audio.AudioError:
+            pass
+        # Optional specialized transforms guided by diagnostic metrics
+        diags = diff.result.get("diagnoses") or []
+        match_diag = next(
+            (
+                d
+                for d in diags
+                if isinstance(d, Mapping)
+                and float(d.get("end", 0.0)) >= float(region["start"])
+                and float(d.get("start", 0.0)) <= float(region["end"])
+            ),
+            None,
+        )
+        if isinstance(match_diag, Mapping):
+            kind = str(match_diag.get("change_kind") or "")
+            raw_metrics = match_diag.get("metrics")
+            metrics: Mapping[str, Any] = raw_metrics if isinstance(raw_metrics, Mapping) else {}
+            if kind == "stereo" and inputs[1].format.channels >= 2:
+                try:
+                    tr_s, _ = audio.diagnostic_mid_side(inputs[1], window_b, "side", options.cache_dir)
+                    views.append(
+                        prompts.ClipView(
+                            "SIDE",
+                            "after",
+                            tr_s.duration_s,
+                            tr_s.offset_s,
+                            inputs[1].format.duration_s,
+                            tr_s.channels,
+                        )
+                    )
+                    transports.append(tr_s)
+                    clip_infos["SIDE"] = ClipInfo(
+                        "SIDE", "B", tr_s.offset_s, tr_s.duration_s, inputs[1].format.duration_s
+                    )
+                except audio.AudioError:
+                    pass
+            elif kind in ("articulation", "attack", "timing") and (window_b[1] - window_b[0]) <= 8.0:
+                try:
+                    tr_slow = audio.diagnostic_time_stretch(inputs[1], window_b, 0.5, options.cache_dir)
+                    views.append(
+                        prompts.ClipView(
+                            "SLOW",
+                            "after",
+                            tr_slow.duration_s,
+                            tr_slow.offset_s,
+                            inputs[1].format.duration_s,
+                            tr_slow.channels,
+                        )
+                    )
+                    transports.append(tr_slow)
+                    clip_infos["SLOW"] = ClipInfo(
+                        "SLOW", "B", tr_slow.offset_s, tr_slow.duration_s, inputs[1].format.duration_s
+                    )
+                except audio.AudioError:
+                    pass
+            elif kind == "resonance" and isinstance(metrics.get("peak_hz"), (int, float)):
+                f_pk = float(metrics["peak_hz"])
+                if f_pk > 100.0:
+                    try:
+                        tr_bd, _ = audio.diagnostic_band_isolate(
+                            inputs[1], window_b, f_pk * 0.7, f_pk * 1.4, options.cache_dir
+                        )
+                        views.append(
+                            prompts.ClipView(
+                                "BAND",
+                                "after",
+                                tr_bd.duration_s,
+                                tr_bd.offset_s,
+                                inputs[1].format.duration_s,
+                                tr_bd.channels,
+                            )
+                        )
+                        transports.append(tr_bd)
+                        clip_infos["BAND"] = ClipInfo(
+                            "BAND", "B", tr_bd.offset_s, tr_bd.duration_s, inputs[1].format.duration_s
+                        )
+                    except audio.AudioError:
+                        pass
+
+    mushra_labels: tuple[str, ...] = ()
+    mushra_expected: tuple[str, str] | None = None
+    if mushra:
+        tr_anc = audio.diagnostic_mushra_anchor(inputs[0], window_a, options.cache_dir)
+        # Deterministic blind permutation from content hash + span
+        digest = hashlib.sha256(f"{inputs[0].sha256}:{window_a[0]:.2f}:{window_a[1]:.2f}".encode()).digest()
+        ref_first = (digest[0] % 2) == 0
+        mushra_labels = ("C1", "C2")
+        if ref_first:
+            cand_pairs = (("C1", tr_a), ("C2", tr_anc))
+            mushra_expected = ("C1", "C2")
+        else:
+            cand_pairs = (("C1", tr_anc), ("C2", tr_a))
+            mushra_expected = ("C2", "C1")
+        for lbl, tr_c in cand_pairs:
+            views.append(
+                prompts.ClipView(
+                    lbl, "before", tr_c.duration_s, tr_c.offset_s, inputs[0].format.duration_s, tr_c.channels
+                )
+            )
+            transports.append(tr_c)
+            clip_infos[lbl] = ClipInfo(lbl, "A", tr_c.offset_s, tr_c.duration_s, inputs[0].format.duration_s)
+
+    return views, transports, clip_infos, mushra_labels, mushra_expected
+
+
 def compare(
     audio_a: str,
     audio_b: str,
@@ -473,10 +1098,15 @@ def compare(
     contexts: Sequence[str],
     counterbalance: bool,
     follow_up: int = 2,
+    probe_mode: str = "auto",
+    mushra: bool = False,
+    stems: Sequence[tuple[str, str, str]] = (),
     options: Options,
 ) -> tuple[Evidence, int]:
     if follow_up < 0:
         raise UsageError("--follow-up must be >= 0")
+    if probe_mode not in PROBE_MODES:
+        raise UsageError(f"--probe-mode must be one of {PROBE_MODES}")
     inputs = _identify_inputs([(audio_a, "A", "before"), (audio_b, "B", "after")])
     ctx_files, ctx_views = _contexts(contexts)
     measurements: list[Measurement] = [audio.pcm_identity(inputs[0], inputs[1])]
@@ -499,8 +1129,80 @@ def compare(
         )
     diff = audio.signal_difference(inputs[0], inputs[1])
     measurements.append(diff)
+    if stems:
+        stem_inputs = [
+            (
+                name,
+                audio.identify(pa, f"{name}:before", "before"),
+                audio.identify(pb, f"{name}:after", "after"),
+            )
+            for name, pa, pb in stems
+        ]
+        measurements.append(audio.delta_debug_stems(inputs[0], inputs[1], stem_inputs))
+
     regions, global_change, spectral_regions, spectral_global = _difference_regions(diff)
     extra: list[str] = [] if diff.result.get("available") else [LIM_DIFF_UNAVAILABLE]
+    numbered_pre = _renumber(measurements)
+    diff_id = numbered_pre[1].id
+
+    # Empirical A/B symmetry check for deterministic diagnoses under --counterbalance
+    cb_aspects: list[str] | None = None
+    if counterbalance and diff.result.get("available") and diff.result.get("audible_change"):
+        diff_rev = audio.signal_difference(inputs[1], inputs[0])
+        cb_aspects = [
+            str(d.get("aspect")) for d in (diff_rev.result.get("diagnoses") or ()) if isinstance(d, Mapping)
+        ]
+
+    det_claims = _diagnosis_claims(diff, diff_id, counterbalance_aspects=cb_aspects, id_prefix="m")
+    if counterbalance:
+        det_claims = tuple(
+            c
+            for c in det_claims
+            if not any(ch.name == evidence.ORDER_CHECK and ch.result == "fail" for ch in c.checks)
+        )
+    stem_claims: tuple[evidence.Claim, ...] = ()
+    for nm in numbered_pre:
+        if nm.kind == "stem-delta-debug":
+            stem_claims = _stem_claims(nm, id_prefix="s")
+
+    audible = bool(diff.result.get("audible_change"))
+    diagnoses = diff.result.get("diagnoses") or []
+    any_voi = any(isinstance(d, Mapping) and bool(d.get("voi")) for d in diagnoses)
+    if probe_mode == "never":
+        need_model = False
+    elif probe_mode == "always":
+        need_model = True
+    else:
+        need_model = (
+            (not diff.result.get("available")) or (question is not None) or (audible and any_voi) or mushra
+        )
+
+    # Zero-VoI fast path (< 500 ms, USD 0): no perceptible change OR fully diagnosed by physics
+    if not need_model:
+        all_det = (*det_claims, *stem_claims)
+        if not audible:
+            summary = (
+                "No perceptible acoustic difference detected above ERB/JND masking and "
+                "phase-invariant spectral thresholds."
+            )
+        else:
+            parts_s = [c.text for c in all_det[:4]]
+            summary = " ".join(parts_s) if parts_s else "Measured acoustic difference diagnosed."
+        return (
+            _evidence(
+                task="compare",
+                status="complete",
+                request=request,
+                inputs=inputs,
+                contexts=ctx_files,
+                measurements=measurements,
+                claims=all_det,
+                summary=summary,
+                limitations=_limitations((), ctx_files, inputs, False, [*extra, LIM_DETERMINISTIC]),
+            ),
+            0,
+        )
+
     transports = _transports(inputs, options, {})
     clips = {inp.label: _clip_info(inp, tr) for inp, tr in zip(inputs, transports, strict=True)}
     built = prompts.build(
@@ -511,8 +1213,6 @@ def compare(
     )
 
     def post(claims: tuple[evidence.Claim, ...]) -> tuple[evidence.Claim, ...]:
-        numbered = _renumber(measurements)
-        diff_id = numbered[1].id
         return evidence.apply_difference_check(
             claims,
             regions=regions,
@@ -522,93 +1222,112 @@ def compare(
             spectral_global=spectral_global,
         )
 
+    def _run_follow_up_region(
+        n: int, region: Mapping[str, Any]
+    ) -> tuple[tuple[evidence.Claim, ...], tuple[evidence.Transport, ...], gemini.Reply | None, list[str]]:
+        start, end = float(region["start"]), float(region["end"])
+        lag = float(diff.result.get("lag_s", 0.0))
+        window_a = (max(0.0, start - 2.0), min(inputs[0].format.duration_s, end + 2.0))
+        window_b = (
+            max(0.0, window_a[0] + lag),
+            min(inputs[1].format.duration_s, window_a[1] + lag),
+        )
+        include_diag = probe_mode == "auto" or mushra
+        views_f, trs_f, clip_infos, m_labels, m_expected = _build_diagnostic_probe(
+            inputs,
+            diff,
+            window_a,
+            window_b,
+            region,
+            options,
+            include_transforms=include_diag,
+            mushra=mushra,
+        )
+        built_f = prompts.build(
+            "compare-focus",
+            views_f,
+            question=question,
+            region=(start - window_a[0], end - window_a[0]),
+            mushra_labels=m_labels,
+        )
+        try:
+            reply = _listen_or_dry(options, built_f, trs_f)
+        except gemini.ProviderError as exc:
+            return (), (), None, [f"FOLLOW_UP_FAILED: {exc.code}"]
+        if reply is None:
+            return (), (), None, []
+        run_claims, run_problems = evidence.claims_from_model(reply.payload, clip_infos, id_prefix=f"f{n}_")
+        run_claims = evidence.apply_difference_check(
+            run_claims,
+            regions=regions,
+            global_change=False,
+            measurement_id=diff_id,
+            spectral_regions=spectral_regions,
+            spectral_global=spectral_global,
+        )
+        lims = list(_problems_limitations(run_problems))
+        if m_expected is not None:
+            got_ref = reply.payload.get("hidden_ref_label")
+            got_anc = reply.payload.get("hidden_anchor_label")
+            ref_ok = got_ref == m_expected[0]
+            anc_ok = got_anc == m_expected[1]
+            detail = f"hidden ref {got_ref!r}=={m_expected[0]!r}, anchor {got_anc!r}=={m_expected[1]!r}"
+            run_claims, dropped = evidence.apply_mushra_screen(
+                run_claims,
+                hidden_ref_ok=ref_ok,
+                hidden_anchor_ok=anc_ok,
+                detail=detail,
+                measurement_id=diff_id,
+            )
+            if dropped:
+                lims.append(f"{LIM_MUSHRA_FAILED}: intercepted {len(dropped)} claims ({detail})")
+        guided = evidence.Check(
+            name="measurement-guided",
+            result="pass",
+            detail=f"re-heard after measured difference region {start:.2f}-{end:.2f} s was pointed out",
+            measurement=diff_id,
+        )
+        tagged = tuple(
+            replace(
+                claim,
+                checks=(*claim.checks, guided),
+                status=evidence.derive_status(claim.loci, (*claim.checks, guided)),
+            )
+            for claim in run_claims
+        )
+        return tagged, tuple(trs_f), reply, lims
+
     def follow_ups(
         checked: tuple[evidence.Claim, ...],
     ) -> tuple[tuple[evidence.Claim, ...], tuple[evidence.Transport, ...], list[gemini.Reply], list[str]]:
-        """Re-hear measured regions no consistent differs-claim covers, as matched excerpts."""
-        if options.dry_run or follow_up <= 0 or not diff.result.get("available") or global_change:
+        """Re-hear uncovered measured regions (waveform, spectral, ERB, stereo) concurrently."""
+        if options.dry_run or follow_up <= 0 or not diff.result.get("available"):
             return (), (), [], []
-        tolerance = evidence.DIFFERENCE_TOLERANCE_S
-        uncovered = [
-            region
-            for region in diff.result.get("regions", [])
-            if "only_in" not in region
-            and not any(
-                c.relation == "differs"
-                and c.status == "consistent"
-                and any(
-                    max(
-                        0.0,
-                        min(loc.end, float(region["end"]) + tolerance)
-                        - max(loc.start, float(region["start"]) - tolerance),
-                    )
-                    > 0
-                    for loc in c.loci
-                    if loc.input == "A"
-                )
-                for c in checked
-            )
-        ]
-        uncovered.sort(key=lambda r: (-float(r.get("peak_db", 0.0)), float(r["start"])))
-        lag = float(diff.result.get("lag_s", 0.0))
-        diff_id = f"m{len(measurements)}"
+        uncovered = _collect_uncovered_regions(diff, checked)[:follow_up]
+        if not uncovered:
+            return (), (), [], []
         out_claims: list[evidence.Claim] = []
         out_transports: list[evidence.Transport] = []
-        replies: list[gemini.Reply] = []
-        limitations: list[str] = []
-        for n, region in enumerate(uncovered[:follow_up]):
-            start, end = float(region["start"]), float(region["end"])
-            window_a = (max(0.0, start - 2.0), min(inputs[0].format.duration_s, end + 2.0))
-            window_b = (
-                max(0.0, window_a[0] + lag),
-                min(inputs[1].format.duration_s, window_a[1] + lag),
-            )
-            tr_a = audio.transport(inputs[0], options.cache_dir, window_a)
-            tr_b = audio.transport(inputs[1], options.cache_dir, window_b)
-            built_f = prompts.build(
-                "compare-focus",
-                [_clip_view(inputs[0], tr_a), _clip_view(inputs[1], tr_b)],
-                region=(start - window_a[0], end - window_a[0]),
-            )
-            try:
-                reply = _listen_or_dry(options, built_f, [tr_a, tr_b])
-            except gemini.ProviderError as exc:
-                limitations.append(f"FOLLOW_UP_FAILED: {exc.code}")
-                break
-            if reply is None:
-                break
-            replies.append(reply)
-            out_transports += [tr_a, tr_b]
-            clip_infos = {"A": _clip_info(inputs[0], tr_a), "B": _clip_info(inputs[1], tr_b)}
-            run_claims, run_problems = evidence.claims_from_model(
-                reply.payload, clip_infos, id_prefix=f"f{n}_"
-            )
-            run_claims = evidence.apply_difference_check(
-                run_claims,
-                regions=regions,
-                global_change=False,
-                measurement_id=diff_id,
-                spectral_regions=spectral_regions,
-                spectral_global=spectral_global,
-            )
-            guided = evidence.Check(
-                name="measurement-guided",
-                result="pass",
-                detail=(f"re-heard after measured difference region {start:.2f}-{end:.2f} s was pointed out"),
-                measurement=diff_id,
-            )
-            for claim in run_claims:
-                checks = (*claim.checks, guided)
-                out_claims.append(
-                    replace(claim, checks=checks, status=evidence.derive_status(claim.loci, checks))
-                )
-            limitations.extend(_problems_limitations(run_problems))
-        if replies:
-            limitations.append(LIM_FOLLOW_UP)
-        return tuple(out_claims), tuple(out_transports), replies, limitations
+        replies_f: list[gemini.Reply] = []
+        limitations_f: list[str] = []
+        if len(uncovered) == 1:
+            results_f = [_run_follow_up_region(0, uncovered[0])]
+        else:
+            with ThreadPoolExecutor(max_workers=min(4, len(uncovered))) as pool:
+                futs = [pool.submit(_run_follow_up_region, n, reg) for n, reg in enumerate(uncovered)]
+                results_f = [fut.result() for fut in futs]
+        for rc, rt, rep, rlim in results_f:
+            out_claims.extend(rc)
+            out_transports.extend(rt)
+            if rep is not None:
+                replies_f.append(rep)
+            limitations_f.extend(rlim)
+        if replies_f:
+            limitations_f.append(LIM_FOLLOW_UP)
+        return tuple(out_claims), tuple(out_transports), replies_f, limitations_f
 
     if not counterbalance:
-        return _run_single(
+        ev, code = _run_single(
             task="compare",
             inputs=inputs,
             contexts=ctx_files,
@@ -623,8 +1342,9 @@ def compare(
             follow_up=follow_ups,
             base_limitations=extra,
         )
-
-    diff_id = f"m{len(measurements)}"
+        if code == 0 and ev.status == "complete" and (det_claims or stem_claims) and probe_mode != "always":
+            ev = replace(ev, claims=(*ev.claims, *det_claims, *stem_claims))
+        return ev, code
 
     def _compare_run(
         order_indices: tuple[int, int], prefix: str
@@ -652,26 +1372,30 @@ def compare(
     all_claims: list[tuple[evidence.Claim, ...]] = []
     problems: list[str] = []
     summaries: list[str] = []
-    for run_index, order_indices in enumerate(((0, 1), (1, 0))):
-        try:
-            reply, run_claims, run_problems, run_summary = _compare_run(
-                order_indices, "c" if run_index == 0 else "k"
-            )
-        except gemini.ProviderError as exc:
-            return (
-                _failed_evidence(
-                    task="compare",
-                    inputs=inputs,
-                    contexts=ctx_files,
-                    brief=None,
-                    request=request,
-                    transports=transports,
-                    measurements=measurements,
-                    error=exc,
-                    limitations=_limitations(transports, ctx_files, inputs, False, extra_limitations),
-                ),
-                3,
-            )
+    try:
+        if options.dry_run:
+            run_outputs = [_compare_run((0, 1), "c"), _compare_run((1, 0), "k")]
+        else:
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                fut0 = pool.submit(_compare_run, (0, 1), "c")
+                fut1 = pool.submit(_compare_run, (1, 0), "k")
+                run_outputs = [fut0.result(), fut1.result()]
+    except gemini.ProviderError as exc:
+        return (
+            _failed_evidence(
+                task="compare",
+                inputs=inputs,
+                contexts=ctx_files,
+                brief=None,
+                request=request,
+                transports=transports,
+                measurements=measurements,
+                error=exc,
+                limitations=_limitations(transports, ctx_files, inputs, False, extra_limitations),
+            ),
+            3,
+        )
+    for reply, run_claims, run_problems, run_summary in run_outputs:
         if reply is None:
             continue
         replies.append(reply)
@@ -680,7 +1404,9 @@ def compare(
         summaries.append(run_summary)
     first, second = [*all_claims, (), ()][:2]
     first, second = evidence.apply_order_check(first, second)
-    claims = tuple(first) + tuple(second)
+    claims, intercepted = evidence.filter_order_consistent((*first, *second))
+    if intercepted:
+        extra_limitations.append(f"{LIM_ORDER_INTERCEPTED}: {len(intercepted)}")
     if not replies:
         extra_limitations.append(LIM_DRY_RUN)
         status = "partial"
@@ -689,6 +1415,8 @@ def compare(
     else:
         f_claims, f_transports, f_replies, f_limits = follow_ups(claims)
         claims = (*claims, *f_claims)
+        if probe_mode != "always" and (det_claims or stem_claims):
+            claims = (*claims, *det_claims, *stem_claims)
         transports = (*transports, *f_transports)
         replies += f_replies
         extra_limitations.extend(f_limits)
@@ -810,7 +1538,14 @@ def _parse_brief(brief_path: str) -> tuple[Brief, prompts.BriefView]:
     )
     view = prompts.BriefView(
         goals=[(g.id, g.text) for g in goals],
-        protect=[(pr.id, pr.text) for pr in protect],
+        protect=[
+            prompts.ProtectionView(
+                id=pr.id,
+                text=pr.text,
+                loci=tuple((loc.start, loc.end, loc.voice) for loc in pr.loci),
+            )
+            for pr in protect
+        ],
     )
     return brief, view
 
@@ -864,6 +1599,23 @@ def _assessments_from_model(
     return tuple(done[t] for t in targets), tuple(problems)
 
 
+def _format_claim_for_assessment(claim: evidence.Claim) -> str:
+    loci_str = (
+        ", ".join(
+            f"{loc.input}:{loc.start:.2f}-{loc.end:.2f} s" + (f" ({loc.voice})" if loc.voice else "")
+            for loc in claim.loci
+        )
+        if claim.loci
+        else "no locus"
+    )
+    rel_str = claim.relation or "none"
+    return (
+        f"origin={claim.origin}, aspect={claim.aspect}, scale={claim.scale}, "
+        f"relation={rel_str}, basis={claim.basis}, loci=[{loci_str}], "
+        f"confidence={claim.confidence}: {claim.text}"
+    )
+
+
 def review(
     audio_path: str,
     *,
@@ -872,17 +1624,20 @@ def review(
     contexts: Sequence[str],
     options: Options,
 ) -> tuple[Evidence, int]:
-    """Goal-blind two-pass review: neutral listening first, text-only assessment second.
+    """Goal-blind two-pass review: neutral listening + measurements first, text-only assessment second.
 
     Pass 1 hears without the brief (hear, or compare when --before is given;
     labels then follow compare convention: A = before, B = subject). Pass 2
-    reads the non-contradicted claims as text and assesses the brief."""
+    reads the non-contradicted model claims and deterministic measurement claims
+    (preserving origin, relation, basis, all loci, Protection.loci and STL
+    quantitative robustness) and assesses the brief."""
     brief, brief_view = _parse_brief(brief_path)
     if before is not None:
         specs = [(before, "A", "before"), (audio_path, "B", "subject")]
     else:
         specs = [(audio_path, "A", "subject")]
     inputs = _identify_inputs(specs)
+    subject_input = inputs[1] if before is not None else inputs[0]
     ctx_files, ctx_views = _contexts(contexts)
     measurements: list[Measurement] = []
     regions: Mapping[str, Sequence[tuple[float, float]]] = {}
@@ -890,6 +1645,7 @@ def review(
     spectral_regions: Mapping[str, Sequence[tuple[float, float]]] | None = None
     spectral_global = False
     identical = False
+    diff_m: Measurement | None = None
     extra: list[str] = [LIM_GOAL_BLIND]
     if before is not None:
         identity = audio.pcm_identity(inputs[0], inputs[1])
@@ -898,17 +1654,53 @@ def review(
         if identical:
             extra.append(LIM_DIFF_UNAVAILABLE)
         else:
-            diff = audio.signal_difference(inputs[0], inputs[1])
-            measurements.append(diff)
-            regions, global_change, spectral_regions, spectral_global = _difference_regions(diff)
-            if not diff.result.get("available"):
+            diff_m = audio.signal_difference(inputs[0], inputs[1])
+            measurements.append(diff_m)
+            regions, global_change, spectral_regions, spectral_global = _difference_regions(diff_m)
+            if not diff_m.result.get("available"):
                 extra.append(LIM_DIFF_UNAVAILABLE)
+    profile_m = audio.acoustic_profile(subject_input, None)
+    measurements.append(profile_m)
+    stl_m: Measurement | None = None
+    if brief.protect:
+        stl_m = audio.monitor_protect_stl(
+            brief.protect,
+            subject=subject_input,
+            before=inputs[0] if before is not None else None,
+            diff_measurement=diff_m,
+        )
+        measurements.append(stl_m)
+        stl_by_id = {
+            str(item["id"]): item
+            for item in (stl_m.result.get("protections") or ())
+            if isinstance(item, Mapping)
+        }
+        brief_view = prompts.BriefView(
+            goals=brief_view.goals,
+            protect=[
+                prompts.ProtectionView(
+                    id=pr.id,
+                    text=pr.text,
+                    loci=tuple((loc.start, loc.end, loc.voice) for loc in pr.loci),
+                    stl_summary=(
+                        f"mode={stl_by_id[pr.id]['mode']}, satisfied={stl_by_id[pr.id]['satisfied']}, "
+                        f"robustness={stl_by_id[pr.id]['robustness_db']} dB"
+                        if pr.id in stl_by_id and stl_by_id[pr.id].get("loci_monitored")
+                        else None
+                    ),
+                )
+                for pr in brief.protect
+            ],
+        )
+
     transports = _transports(inputs, options, {})
     clips = {inp.label: _clip_info(inp, tr) for inp, tr in zip(inputs, transports, strict=True)}
+    prompt_m = _compact_profile(profile_m, 0.0) if before is None else None
     built = prompts.build(
         "compare" if before is not None else "hear",
         [_clip_view(inp, tr) for inp, tr in zip(inputs, transports, strict=True)],
         contexts=ctx_views,
+        measurements={"acoustic_profile": prompt_m} if prompt_m else None,
     )
     request = Request(question=None, focus=None, measures=(), counterbalance=False, follow_up=0)
 
@@ -941,28 +1733,38 @@ def review(
         status = "partial"
     else:
         claims, problems = evidence.claims_from_model(reply.payload, clips)
-        if before is not None:
-            numbered = _renumber(measurements)
-            claims = evidence.apply_identity_check(claims, identical=identical, measurement_id=numbered[0].id)
-            if len(numbered) > 1:
+        numbered = _renumber(measurements)
+        by_kind = {m.kind: m for m in numbered}
+        if before is not None and "pcm-identity" in by_kind:
+            claims = evidence.apply_identity_check(
+                claims, identical=identical, measurement_id=by_kind["pcm-identity"].id
+            )
+            if "signal-difference" in by_kind:
                 claims = evidence.apply_difference_check(
                     claims,
                     regions=regions,
                     global_change=global_change,
-                    measurement_id=numbered[1].id,
+                    measurement_id=by_kind["signal-difference"].id,
                     spectral_regions=spectral_regions,
                     spectral_global=spectral_global,
                 )
-        assessable = [c for c in claims if c.status != "contradicted"]
-        lines = [
-            (
-                i,
-                f"{c.aspect}, {c.scale}, "
-                + (f"{c.loci[0].start:.1f}-{c.loci[0].end:.1f} s" if c.loci else "no locus")
-                + f", {c.confidence}: {c.text}",
+        # Append goal-blind deterministic measurement claims after model claims
+        extra_det: list[evidence.Claim] = []
+        if "acoustic-profile" in by_kind:
+            extra_det.extend(
+                _profile_claims(
+                    by_kind["acoustic-profile"],
+                    subject_input.label,
+                    subject_input.format.duration_s,
+                    id_prefix="m",
+                )
             )
-            for i, c in enumerate(assessable)
-        ]
+        if "stl-protect" in by_kind:
+            extra_det.extend(_stl_claims(by_kind["stl-protect"], subject_input.label, id_prefix="stl_"))
+        claims = (*claims, *extra_det)
+
+        assessable = [c for c in claims if c.status != "contradicted"]
+        lines = [(i, _format_claim_for_assessment(c)) for i, c in enumerate(assessable)]
         built2 = prompts.build_assessment(brief_view, lines)
         try:
             reply2 = _listen_or_dry(options, built2, ())

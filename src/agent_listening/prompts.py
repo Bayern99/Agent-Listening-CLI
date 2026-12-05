@@ -57,9 +57,17 @@ class ContextView:
 
 
 @dataclass(frozen=True)
+class ProtectionView:
+    id: str
+    text: str
+    loci: tuple[tuple[float, float, str | None], ...] = ()
+    stl_summary: str | None = None
+
+
+@dataclass(frozen=True)
 class BriefView:
     goals: Sequence[tuple[str, str]]
-    protect: Sequence[tuple[str, str]]
+    protect: Sequence[ProtectionView | tuple[str, str]]
 
 
 @dataclass(frozen=True)
@@ -91,19 +99,35 @@ def _context_block(context: ContextView) -> str:
     )
 
 
+def _measurements_block(measurements: Mapping[str, object] | None) -> str:
+    if not measurements:
+        return ""
+    data = json.dumps(measurements, ensure_ascii=False, sort_keys=True)
+    return (
+        "\nDeterministic acoustic measurements of this clip (computed from the signal, not heard; "
+        "culture-neutral Hz, dBFS, ms, s and relative cents; times are relative to the clip):\n"
+        f"```json\n{data}\n```\n"
+        "Use the measurements only to ground and direct your attention. Report what you hear, "
+        "and say so when a measurement and your hearing disagree."
+    )
+
+
 def _task_text(
     task: str,
     clips: Sequence[ClipView],
     question: str | None,
     measurements: Mapping[str, object] | None,
     region: tuple[float, float] | None = None,
+    mushra_labels: Sequence[str] = (),
 ) -> str:
     if task == "hear":
         return (
             "Listen to clip A. Describe what is perceptible: overall character; the voices or streams and "
-            "their roles; timbre, articulation and resonance; texture; pulse or its absence; tuning; "
-            "dynamics; phrases, sections and form, including repetitions, returns and transformations. "
-            "Write a 2-5 sentence summary and time-located claims with relations."
+            "their roles and entry order; foreground/background balance; timbre, attack sharpness or swell, "
+            "articulation and any narrowband resonance; texture; pulse or its absence; tuning agreement and "
+            "beating; dynamics; phrases, sections and form, including repetitions, returns and "
+            "transformations. Write a 2-5 sentence summary and time-located claims with relations."
+            f"{_measurements_block(measurements)}"
         )
     if task == "ask":
         return (
@@ -111,6 +135,7 @@ def _task_text(
             "Put a direct answer in `answer`. If the question offers lettered options, begin the answer "
             "with the single option letter. If the audio does not let you decide, say so. Then give the "
             "claims that support the answer."
+            f"{_measurements_block(measurements)}"
         )
     if task == "compare":
         extra = f"\nFocus question: {question}" if question else ""
@@ -123,13 +148,26 @@ def _task_text(
     if task == "compare-focus":
         if region is None:
             raise ValueError("compare-focus needs a region")
+        mushra_note = ""
+        if mushra_labels:
+            joined = ", ".join(mushra_labels)
+            mushra_note = (
+                f"\nCalibration check: among the blind candidate clips ({joined}), exactly one is a "
+                "hidden copy identical to clip A and one is a dull 3.5 kHz lowpass-filtered anchor. "
+                "Identify `hidden_ref_label` (identical to clip A) and `hidden_anchor_label` (muffled "
+                "lowpass anchor) alongside your comparison."
+            )
+        extra_q = f"\nFocus question: {question}" if question else ""
         return (
-            "Clips A and B are matching excerpts of the earlier and the later version. A deterministic "
+            "Clips A and B are matching excerpts of the earlier and the later version. Additional "
+            "diagnostic clips (such as aligned residual, band-isolated, Mid/Side or slowed excerpts) "
+            "may be supplied to expose subtle detail above codec masking. A deterministic "
             f"measurement shows that the audio signal differs between them from about {region[0]:.2f} s to "
             f"{region[1]:.2f} s (clip time). Listen closely to that region and describe what changed "
             "perceptibly: which voice or sound, and how (pitch, tuning, timing, articulation, timbre or "
-            "resonance, dynamics, texture). A measured signal difference does not guarantee an audible one; "
-            'if you cannot hear a difference, say so and return no "differs" claims.'
+            "resonance, dynamics, texture, space). A measured signal difference does not guarantee an "
+            'audible one; if you cannot hear a difference, say so and return no "differs" claims.'
+            f"{extra_q}{mushra_note}{_measurements_block(measurements)}"
         )
     if task == "investigate":
         focus = question or (
@@ -163,7 +201,7 @@ def _assessments_schema(targets: Sequence[str]) -> dict[str, object]:
     }
 
 
-def _schema(task: str, labels: Sequence[str]) -> dict[str, object]:
+def _schema(task: str, labels: Sequence[str], mushra_labels: Sequence[str] = ()) -> dict[str, object]:
     locus = {
         "type": "object",
         "properties": {
@@ -195,6 +233,10 @@ def _schema(task: str, labels: Sequence[str]) -> dict[str, object]:
     if task in ("ask", "investigate"):
         properties["answer"] = {"type": "string"}
         required.append("answer")
+    if mushra_labels:
+        properties["hidden_ref_label"] = {"type": "string", "enum": list(mushra_labels)}
+        properties["hidden_anchor_label"] = {"type": "string", "enum": list(mushra_labels)}
+        required.extend(["hidden_ref_label", "hidden_anchor_label"])
     return {"type": "object", "properties": properties, "required": required}
 
 
@@ -206,41 +248,62 @@ def build(
     contexts: Sequence[ContextView] = (),
     measurements: Mapping[str, object] | None = None,
     region: tuple[float, float] | None = None,
+    mushra_labels: Sequence[str] = (),
 ) -> ListeningPrompt:
     parts = [
         "Clips:",
         *(_clip_line(clip) for clip in clips),
         "",
-        _task_text(task, clips, question, measurements, region),
+        _task_text(task, clips, question, measurements, region, mushra_labels),
     ]
     parts.extend(f"\n{_context_block(context)}" for context in contexts)
     return ListeningPrompt(
         system=INSTRUCTIONS,
         prompt="\n".join(parts),
-        schema=_schema(task, [clip.label for clip in clips]),
+        schema=_schema(task, [clip.label for clip in clips], mushra_labels),
     )
 
 
 ASSESSMENT_INSTRUCTIONS = """\
-You assess a composition render against the composer's goals using only listening claims written by a \
-separate listening pass that did not know the goals. You cannot hear the audio. Downstream agents revise \
-the music based on your verdicts, so an unsupported verdict is worse than "unclear".
-"""
+You assess a composition render against the composer's goals using only listening and deterministic \
+measurement claims written by a separate goal-blind pass that did not know the goals. You cannot hear \
+the audio. Downstream agents revise the music based on your verdicts, so an unsupported verdict or false \
+alarm is worse than "unclear". When objective measurement claims (origin=measurement) directly measure \
+an acoustic property (attack rise time, register prominence, staggered entry times, cross-register tuning \
+alignment, narrowband resonance prominence, STL protection robustness), treat them as primary evidence \
+over vague or generic listening impressions."""
+
+
+def _format_protection(item: ProtectionView | tuple[str, str]) -> str:
+    if isinstance(item, tuple):
+        return f"- {item[0]}: {item[1]}"
+    parts = [f"- {item.id}: {item.text}"]
+    if item.loci:
+        spans = ", ".join(f"{s:.2f}-{e:.2f} s" + (f" ({v})" if v else "") for s, e, v in item.loci)
+        parts.append(f"  loci: {spans}")
+    if item.stl_summary:
+        parts.append(f"  STL monitor: {item.stl_summary}")
+    return "\n".join(parts)
 
 
 def build_assessment(brief: BriefView, claims: Sequence[tuple[int, str]]) -> ListeningPrompt:
     goals = "\n".join(f"- {gid}: {text}" for gid, text in brief.goals) or "- (none)"
-    protect = "\n".join(f"- {pid}: {text}" for pid, text in brief.protect) or "- (none)"
+    protect = "\n".join(_format_protection(item) for item in brief.protect) or "- (none)"
     listed = "\n".join(f"[{index}] {text}" for index, text in claims) or "(no claims)"
+    targets = [gid for gid, _ in brief.goals] + [
+        item.id if isinstance(item, ProtectionView) else item[0] for item in brief.protect
+    ]
     prompt = (
-        "Listening claims about the render (index, then aspect, scale, time span, confidence and text):\n"
+        "Claims about the render (index, origin, aspect, scale, relation, basis, loci, confidence, text):\n"
         f"{listed}\n\nGoals:\n{goals}\nProtected relationships:\n{protect}\n\n"
         "Give one assessment for every goal and protected relationship: met, partly, not-met or unclear. "
         "Use unclear whenever no claim directly addresses it; never infer a problem or a success that the "
-        "claims do not state. Cite the indices of the claims you rely on, and say in the note what they "
-        "show. Write a 1-3 sentence summary."
+        "claims do not state. When deterministic measurement claims confirm that a goal's acoustic condition "
+        "is satisfied (e.g., gradual attack rise time, staggered entries, prominent foreground register, "
+        "in-tune registers within ~15 cents, absence of narrowband whistling resonance, positive STL "
+        "robustness), mark it met rather than raising a false alarm. Cite the indices of the claims you "
+        "rely on, and say in the note what they show. Write a 1-3 sentence summary."
     )
-    targets = [gid for gid, _ in brief.goals] + [pid for pid, _ in brief.protect]
     schema = {
         "type": "object",
         "properties": {

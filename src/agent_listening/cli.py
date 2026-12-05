@@ -68,6 +68,26 @@ def _parser() -> argparse.ArgumentParser:
         metavar="N",
         help="re-listen calls for uncovered measured regions (0 disables, default 2)",
     )
+    compare.add_argument(
+        "--probe-mode",
+        choices=("auto", "always", "never"),
+        default="auto",
+        help="model probe policy: auto (VoI-gated, default), always, or never",
+    )
+    compare.add_argument(
+        "--mushra",
+        action="store_true",
+        help="enable MUSHRA hidden-reference and 3.5 kHz anchor post-screening",
+    )
+    compare.add_argument(
+        "--stem",
+        action="append",
+        default=[],
+        metavar="NAME=BEFORE:AFTER",
+        help="paired stem/bus audio for gray-box Delta Debugging (repeatable)",
+    )
+    compare.add_argument("--stems-before", default=None, help="directory of before stems")
+    compare.add_argument("--stems-after", default=None, help="directory of after stems")
 
     investigate = listening("investigate", "zoomed listening plus deterministic measurements")
     investigate.add_argument("audio")
@@ -198,6 +218,38 @@ def _emit(args: argparse.Namespace, result: Any, code: int) -> int:
     return code
 
 
+def _parse_stems(args: argparse.Namespace) -> list[tuple[str, str, str]]:
+    from agent_listening import tasks
+
+    pairs: list[tuple[str, str, str]] = []
+    for raw in getattr(args, "stem", ()) or ():
+        if "=" not in raw:
+            raise tasks.UsageError(f"bad --stem spec (expected NAME=BEFORE:AFTER): {raw!r}")
+        name, rest = raw.split("=", 1)
+        if ":" not in rest:
+            raise tasks.UsageError(f"bad --stem spec (expected NAME=BEFORE:AFTER): {raw!r}")
+        before_p, after_p = rest.split(":", 1)
+        if not name.strip() or not before_p or not after_p:
+            raise tasks.UsageError(f"bad --stem spec: {raw!r}")
+        pairs.append((name.strip(), before_p, after_p))
+    dir_a = getattr(args, "stems_before", None)
+    dir_b = getattr(args, "stems_after", None)
+    if bool(dir_a) != bool(dir_b):
+        raise tasks.UsageError("--stems-before and --stems-after must be supplied together")
+    if dir_a and dir_b:
+        pa, pb = Path(dir_a), Path(dir_b)
+        if not pa.is_dir() or not pb.is_dir():
+            raise tasks.UsageError("--stems-before and --stems-after must be readable directories")
+        a_files = {p.name: p for p in sorted(pa.iterdir()) if p.is_file() and p.suffix.lower() in AUDIO_EXTS}
+        b_files = {p.name: p for p in sorted(pb.iterdir()) if p.is_file() and p.suffix.lower() in AUDIO_EXTS}
+        common = sorted(set(a_files) & set(b_files))
+        if not common:
+            raise tasks.UsageError("no matching audio stems found in --stems-before / --stems-after")
+        for fname in common:
+            pairs.append((Path(fname).stem, str(a_files[fname]), str(b_files[fname])))
+    return pairs
+
+
 def _run_command(args: argparse.Namespace) -> tuple[Any, int]:
     from agent_listening import tasks
 
@@ -220,6 +272,9 @@ def _run_command(args: argparse.Namespace) -> tuple[Any, int]:
             contexts=args.context,
             counterbalance=args.counterbalance,
             follow_up=args.follow_up,
+            probe_mode=args.probe_mode,
+            mushra=args.mushra,
+            stems=_parse_stems(args),
             options=options,
         )
     if args.command == "investigate":

@@ -90,8 +90,15 @@ def _generate(argv: list[str], stdin: str) -> int:
         print(json.dumps(err), file=sys.stderr)
         return exit_code
     reply_path = os.environ.get("FAKE_GEMINI_REPLY")
+    swapped_path = os.environ.get("FAKE_GEMINI_REPLY_SWAPPED")
+    if swapped_path:
+        prompt_text = argv[1] if len(argv) > 1 else ""
+        pos_a = prompt_text.find("- Clip A (")
+        pos_b = prompt_text.find("- Clip B (")
+        if pos_b != -1 and (pos_a == -1 or pos_b < pos_a):
+            reply_path = swapped_path
     replies = os.environ.get("FAKE_GEMINI_REPLIES")
-    if replies:
+    if replies and not swapped_path:
         paths = json.loads(replies)
         reply_path = paths[min(_generate_index(), len(paths) - 1)]
     payload = json.loads(Path(reply_path).read_text(encoding="utf-8")) if reply_path else DEFAULT_REPLY

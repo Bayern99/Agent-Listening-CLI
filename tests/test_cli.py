@@ -126,7 +126,7 @@ def test_compare_difference_contradicts_fake_claim(tmp_path):
         ],
     }
     env, _log = _env(tmp_path, FAKE_GEMINI_REPLY=_reply(tmp_path, payload))
-    proc = _run(["compare", str(a), str(b)], env)
+    proc = _run(["compare", str(a), str(b), "--probe-mode", "always"], env)
     assert proc.returncode == 0, proc.stderr
     ev = json.loads(proc.stdout)
     assert ev["claims"][0]["status"] == "contradicted"
@@ -151,7 +151,7 @@ def test_compare_counterbalance(tmp_path):
         ],
     }
     env, log = _env(tmp_path, FAKE_GEMINI_REPLY=_reply(tmp_path, payload))
-    proc = _run(["compare", str(a), str(b), "--counterbalance"], env)
+    proc = _run(["compare", str(a), str(b), "--counterbalance", "--probe-mode", "always"], env)
     assert proc.returncode == 0, proc.stderr
     ev = json.loads(proc.stdout)
     gens = [e for e in read_log(log) if e["argv"][:1] == ["generate"]]
@@ -163,9 +163,9 @@ def test_compare_counterbalance(tmp_path):
         return [argv[i + 1] for i, arg in enumerate(argv) if arg == "-i"]
 
     a_path, b_path = ev["transport"][0]["path"], ev["transport"][1]["path"]
-    assert inputs_of(gens[0]["argv"]) == [a_path, b_path]
-    assert inputs_of(gens[1]["argv"]) == [b_path, a_path]
-    second_prompt = gens[1]["argv"][1]
+    by_inputs = {tuple(inputs_of(g["argv"])): g["argv"][1] for g in gens}
+    assert set(by_inputs) == {(a_path, b_path), (b_path, a_path)}
+    second_prompt = by_inputs[(b_path, a_path)]
     assert second_prompt.index("Clip B") < second_prompt.index("Clip A")
 
 
@@ -582,7 +582,7 @@ def _follow_reply():
 def test_compare_follow_up_fires_on_uncovered_region(tmp_path):
     a, b = _compare_pair(tmp_path, [(1.0, 2.0, 3.0)])
     env, log = _env(tmp_path, FAKE_GEMINI_REPLIES=_replies_env(tmp_path, [UNCHANGED_REPLY, _follow_reply()]))
-    proc = _run(["compare", str(a), str(b)], env)
+    proc = _run(["compare", str(a), str(b), "--probe-mode", "always"], env)
     assert proc.returncode == 0, proc.stderr
     ev = json.loads(proc.stdout)
     gens = [e for e in read_log(log) if e["argv"][:1] == ["generate"]]
@@ -629,7 +629,7 @@ def test_compare_follow_up_skipped_when_region_covered(tmp_path):
         ],
     }
     env, log = _env(tmp_path, FAKE_GEMINI_REPLY=_reply(tmp_path, covered_reply))
-    proc = _run(["compare", str(a), str(b)], env)
+    proc = _run(["compare", str(a), str(b), "--probe-mode", "always"], env)
     assert proc.returncode == 0, proc.stderr
     gens = [e for e in read_log(log) if e["argv"][:1] == ["generate"]]
     assert len(gens) == 1
@@ -638,7 +638,7 @@ def test_compare_follow_up_skipped_when_region_covered(tmp_path):
 def test_compare_follow_up_zero_disables(tmp_path):
     a, b = _compare_pair(tmp_path, [(1.0, 2.0, 3.0)])
     env, log = _env(tmp_path)
-    proc = _run(["compare", str(a), str(b), "--follow-up", "0"], env)
+    proc = _run(["compare", str(a), str(b), "--follow-up", "0", "--probe-mode", "always"], env)
     assert proc.returncode == 0, proc.stderr
     gens = [e for e in read_log(log) if e["argv"][:1] == ["generate"]]
     assert len(gens) == 1
@@ -648,7 +648,7 @@ def test_compare_follow_up_zero_disables(tmp_path):
 def test_compare_follow_up_skipped_on_global_change(tmp_path):
     a, b = _compare_pair(tmp_path, [(0.0, 5.0, 4.0)])
     env, log = _env(tmp_path)
-    proc = _run(["compare", str(a), str(b)], env)
+    proc = _run(["compare", str(a), str(b), "--probe-mode", "always"], env)
     assert proc.returncode == 0, proc.stderr
     gens = [e for e in read_log(log) if e["argv"][:1] == ["generate"]]
     assert len(gens) == 1
@@ -661,7 +661,7 @@ def test_compare_follow_up_failure_keeps_main_result(tmp_path):
         FAKE_GEMINI_FAIL_SEQUENCE="ok,server_error,server_error,server_error",
         FAKE_GEMINI_FAIL_MESSAGE="High demand. Please retry in 0s.",
     )
-    proc = _run(["compare", str(a), str(b)], env)
+    proc = _run(["compare", str(a), str(b), "--probe-mode", "always"], env)
     assert proc.returncode == 0, proc.stderr
     ev = json.loads(proc.stdout)
     assert ev["status"] == "complete"
@@ -671,7 +671,7 @@ def test_compare_follow_up_failure_keeps_main_result(tmp_path):
 def test_compare_follow_up_picks_highest_peak(tmp_path):
     a, b = _compare_pair(tmp_path, [(1.0, 1.4, 1.5), (3.0, 3.5, 6.0)])
     env, log = _env(tmp_path, FAKE_GEMINI_REPLIES=_replies_env(tmp_path, [UNCHANGED_REPLY, _follow_reply()]))
-    proc = _run(["compare", str(a), str(b), "--follow-up", "1"], env)
+    proc = _run(["compare", str(a), str(b), "--follow-up", "1", "--probe-mode", "always"], env)
     assert proc.returncode == 0, proc.stderr
     ev = json.loads(proc.stdout)
     gens = [e for e in read_log(log) if e["argv"][:1] == ["generate"]]
@@ -739,7 +739,7 @@ def test_compare_phase_only_waveform_global(tmp_path):
         ],
     }
     env, _ = _env(tmp_path, FAKE_GEMINI_REPLY=_reply(tmp_path, reply))
-    proc = _run(["compare", str(a), str(b)], env)
+    proc = _run(["compare", str(a), str(b), "--probe-mode", "always"], env)
     assert proc.returncode == 0, proc.stderr
     ev = json.loads(proc.stdout)
     diff = next(m for m in ev["measurements"] if m["kind"] == "signal-difference")
@@ -757,7 +757,7 @@ def test_compare_spectral_global_contradicts_unchanged(tmp_path):
     a, b = _write_pair(tmp_path, a_data, np.tanh(2.5 * a_data) * 0.8)
     reply = {"summary": "same", "claims": [_claim("no audible difference", "unchanged")]}
     env, _ = _env(tmp_path, FAKE_GEMINI_REPLY=_reply(tmp_path, reply))
-    proc = _run(["compare", str(a), str(b)], env)
+    proc = _run(["compare", str(a), str(b), "--probe-mode", "always"], env)
     assert proc.returncode == 0, proc.stderr
     ev = json.loads(proc.stdout)
     diff = next(m for m in ev["measurements"] if m["kind"] == "signal-difference")
@@ -784,7 +784,7 @@ def test_recheck_claims_reapplies_current_checks(tmp_path):
         ],
     }
     env, _ = _env(tmp_path, FAKE_GEMINI_REPLY=_reply(tmp_path, payload))
-    proc = _run(["compare", str(a), str(b), "--follow-up", "0"], env)
+    proc = _run(["compare", str(a), str(b), "--follow-up", "0", "--probe-mode", "always"], env)
     assert proc.returncode == 0, proc.stderr
     doc = json.loads(proc.stdout)
     assert doc["claims"][0]["status"] == "contradicted"
@@ -816,3 +816,199 @@ def test_recheck_claims_reapplies_current_checks(tmp_path):
     assert proc.returncode == 0, proc.stderr
     with pytest.raises(tasks.UsageError):
         tasks.recheck_claims(json.loads(proc.stdout))
+
+
+# --- VoI gating, spectral follow-up, hard interception, review loci/STL, gray-box stems ---
+
+
+def test_compare_auto_zero_voi_on_nearnull_and_phase_only(tmp_path):
+    """Default auto mode: near-null and phase-only pairs make 0 model calls and 0 differs claims."""
+    rng = np.random.default_rng(7)
+    a_data = _tone_mix()
+    a, b_null = _write_pair(tmp_path, a_data, a_data + rng.normal(0, 1e-5, a_data.shape))
+    env, log = _env(tmp_path)
+    proc = _run(["compare", str(a), str(b_null)], env)
+    assert proc.returncode == 0, proc.stderr
+    ev = json.loads(proc.stdout)
+    assert ev["claims"] == []
+    assert "DETERMINISTIC_PRE_SCREEN_NO_MODEL_CALL" in ev["limitations"]
+    assert not log.exists() or [e for e in read_log(log) if e["argv"][:1] == ["generate"]] == []
+
+    # Pure phase re-render (polarity flip)
+    _, b_phase = _write_pair(tmp_path, a_data, -a_data)
+    proc2 = _run(["compare", str(a), str(b_phase)], env)
+    assert proc2.returncode == 0, proc2.stderr
+    ev2 = json.loads(proc2.stdout)
+    assert ev2["claims"] == []
+    assert not log.exists() or [e for e in read_log(log) if e["argv"][:1] == ["generate"]] == []
+
+
+def test_compare_auto_deterministic_diagnosis_no_model_call(tmp_path):
+    """Default auto mode diagnoses clear gain change deterministically with 0 model calls."""
+    a, b = _compare_pair(tmp_path, [(1.5, 3.0, 2.5)])
+    env, log = _env(tmp_path)
+    proc = _run(["compare", str(a), str(b)], env)
+    assert proc.returncode == 0, proc.stderr
+    ev = json.loads(proc.stdout)
+    assert ev["status"] == "complete"
+    assert any(
+        c["origin"] == "measurement" and c["aspect"] == "dynamics" and c["status"] == "consistent"
+        for c in ev["claims"]
+    )
+    assert not log.exists() or [e for e in read_log(log) if e["argv"][:1] == ["generate"]] == []
+
+
+def test_compare_follow_up_fires_on_spectral_region_under_global_waveform(tmp_path):
+    """Goal 5: when waveform diff is global (phase flip) but spectral diff is local, follow-up still fires."""
+    a_data = _tone_mix()
+    b_data = -a_data.copy()
+    lo, hi = int(1.5 * SR), int(3.0 * SR)
+    b_data[lo:hi] *= 3.0  # local spectral gain inside global polarity flip
+    a, b = _write_pair(tmp_path, a_data, b_data)
+    env, log = _env(tmp_path, FAKE_GEMINI_REPLIES=_replies_env(tmp_path, [UNCHANGED_REPLY, _follow_reply()]))
+    proc = _run(["compare", str(a), str(b), "--probe-mode", "always"], env)
+    assert proc.returncode == 0, proc.stderr
+    ev = json.loads(proc.stdout)
+    diff = next(m for m in ev["measurements"] if m["kind"] == "signal-difference")
+    assert diff["result"]["global_change"] is True
+    assert diff["result"]["spectral"]["regions"]
+    gens = [e for e in read_log(log) if e["argv"][:1] == ["generate"]]
+    assert len(gens) == 2
+
+
+def test_compare_counterbalance_hard_intercepts_inconsistent_model_claim(tmp_path):
+    """Goal 2: order-inconsistent model differs-claims are hard-intercepted (zero pass-through)."""
+    a, b = _compare_pair(tmp_path, [(1.0, 2.5, 3.0)])
+    r1 = {
+        "summary": "run1",
+        "claims": [
+            {
+                "text": "hallucinated pitch shift",
+                "aspect": "pitch",
+                "scale": "event",
+                "loci": [{"clip": "A", "start": 1.0, "end": 2.5}],
+                "relation": "differs",
+                "basis": "audio",
+                "confidence": "high",
+            }
+        ],
+    }
+    r2 = {"summary": "run2", "claims": []}
+    r1_path = tmp_path / "r1.json"
+    r2_path = tmp_path / "r2.json"
+    r1_path.write_text(json.dumps(r1))
+    r2_path.write_text(json.dumps(r2))
+    env, _ = _env(tmp_path, FAKE_GEMINI_REPLY=str(r1_path), FAKE_GEMINI_REPLY_SWAPPED=str(r2_path))
+    proc = _run(
+        ["compare", str(a), str(b), "--counterbalance", "--probe-mode", "always", "--follow-up", "0"], env
+    )
+    assert proc.returncode == 0, proc.stderr
+    ev = json.loads(proc.stdout)
+    assert not [c for c in ev["claims"] if c["origin"] == "model" and c["relation"] == "differs"]
+    assert any(lim.startswith("ORDER_INCONSISTENT_INTERCEPTED") for lim in ev["limitations"])
+
+
+def test_compare_mushra_hard_intercepts_failed_calibration(tmp_path):
+    """Goal 2: MUSHRA hidden-reference/anchor failure hard-intercepts unreliable follow-up claims."""
+    a, b = _compare_pair(tmp_path, [(1.0, 2.5, 3.0)])
+    bad_mushra = {
+        "summary": "bad",
+        "hidden_ref_label": "C1",
+        "hidden_anchor_label": "C1",  # impossible: same label for ref and anchor -> guaranteed fail
+        "claims": [
+            {
+                "text": "unreliable probe claim",
+                "aspect": "dynamics",
+                "scale": "event",
+                "loci": [{"clip": "A", "start": 1.0, "end": 2.5}],
+                "relation": "differs",
+                "basis": "audio",
+                "confidence": "high",
+            }
+        ],
+    }
+    env, _ = _env(tmp_path, FAKE_GEMINI_REPLIES=_replies_env(tmp_path, [UNCHANGED_REPLY, bad_mushra]))
+    proc = _run(["compare", str(a), str(b), "--mushra", "--probe-mode", "always", "--follow-up", "1"], env)
+    assert proc.returncode == 0, proc.stderr
+    ev = json.loads(proc.stdout)
+    assert not [c for c in ev["claims"] if c["id"].startswith("f0_")]
+    assert any(lim.startswith("MUSHRA_CALIBRATION_FAILED") for lim in ev["limitations"])
+
+
+def test_review_pass2_preserves_protection_loci_stl_and_claim_fields(tmp_path):
+    """Goal 5: Pass 2 receives Protection.loci, STL robustness, and claim origin/relation/basis/loci."""
+    before_wav, wav = _compare_pair(tmp_path, [(3.0, 4.0, 3.0)])
+    brief = tmp_path / "brief.json"
+    brief.write_text(
+        json.dumps(
+            {
+                "goals": ["raise the late section"],
+                "protect": [
+                    {
+                        "id": "p1",
+                        "text": "opening stays intact",
+                        "loci": [{"start": 0.2, "end": 1.5, "voice": "bass"}],
+                    }
+                ],
+            }
+        )
+    )
+    pass1 = {
+        "summary": "s",
+        "claims": [
+            {
+                "text": "opening unchanged",
+                "aspect": "dynamics",
+                "scale": "phrase",
+                "loci": [{"clip": "A", "start": 0.2, "end": 1.5, "voice": "bass"}],
+                "relation": "unchanged",
+                "basis": "audio+context",
+                "confidence": "high",
+            }
+        ],
+    }
+    pass2 = _review_pass2(
+        [
+            {"target": "g1", "verdict": "met", "claims": [0], "note": "n"},
+            {"target": "p1", "verdict": "met", "claims": [0], "note": "n"},
+        ]
+    )
+    env, log = _env(tmp_path, FAKE_GEMINI_REPLIES=_replies_env(tmp_path, [pass1, pass2]))
+    proc = _run(["review", str(wav), "--brief", str(brief), "--before", str(before_wav)], env)
+    assert proc.returncode == 0, proc.stderr
+    ev = json.loads(proc.stdout)
+    assert any(m["kind"] == "stl-protect" for m in ev["measurements"])
+    second_prompt = [e["argv"][1] for e in read_log(log) if e["argv"][:1] == ["generate"]][1]
+    assert "0.20-1.50 s (bass)" in second_prompt
+    assert "STL monitor:" in second_prompt
+    assert "relation=unchanged" in second_prompt
+    assert "basis=audio+context" in second_prompt
+    assert "origin=measurement" in second_prompt
+
+
+def test_compare_graybox_stem_delta_debugging(tmp_path):
+    """Goal 4: optional --stem gray-box Delta Debugging isolates exact culprit voice."""
+    t = np.arange(int(4 * SR)) / SR
+    v1 = np.repeat((0.2 * np.sin(2 * np.pi * 220 * t))[:, None], 2, axis=1)
+    v2 = np.repeat((0.2 * np.sin(2 * np.pi * 440 * t))[:, None], 2, axis=1)
+    v2_mod = v2.copy()
+    v2_mod[int(1.0 * SR) : int(3.0 * SR)] = 0.0
+    s1a, s1b = tmp_path / "v1a.wav", tmp_path / "v1b.wav"
+    s2a, s2b = tmp_path / "v2a.wav", tmp_path / "v2b.wav"
+    ma, mb = tmp_path / "ma.wav", tmp_path / "mb.wav"
+    for p, d in ((s1a, v1), (s1b, v1), (s2a, v2), (s2b, v2_mod), (ma, v1 + v2), (mb, v1 + v2_mod)):
+        sf.write(str(p), d, SR, subtype="PCM_24")
+    env, _ = _env(tmp_path)
+    proc = _run(
+        ["compare", str(ma), str(mb), "--stem", f"low={s1a}:{s1b}", "--stem", f"high={s2a}:{s2b}"],
+        env,
+    )
+    assert proc.returncode == 0, proc.stderr
+    ev = json.loads(proc.stdout)
+    dd = next(m for m in ev["measurements"] if m["kind"] == "stem-delta-debug")
+    assert dd["result"]["culprit_stems"] == ["high"]
+    assert dd["result"]["unchanged_stems"] == ["low"]
+    assert any(
+        c["origin"] == "measurement" and any(loc.get("voice") == "high" for loc in c["loci"])
+        for c in ev["claims"]
+    )
