@@ -2055,11 +2055,40 @@ def _profile_arrays(data: npt.NDArray[Any], sr: int, base_s: float) -> dict[str,
         picked.sort()
         onset_peaks = [{"t": t_o, "strength": st_o, "peak_hz": pks} for t_o, st_o, pks in picked]
 
+    # 7. Broadband level, standard octave-band distribution, spectral center and 85% rolloff
+    overall_level_db = round(20.0 * float(np.log10(max(float(np.sqrt(np.mean(mono**2))), 1e-10))), 1)
+    tot_pwr_all = float(pwr.sum()) or 1e-30
+    oct_bands: dict[str, float] = {}
+    oct_centers = (63, 125, 250, 500, 1000, 2000, 4000, 8000, 16000)
+    for oi, o_center in enumerate(oct_centers):
+        o_lo = o_center / np.sqrt(2.0)
+        o_hi = (
+            (oct_centers[oi + 1] / np.sqrt(2.0))
+            if oi + 1 < len(oct_centers)
+            else min(o_center * np.sqrt(2.0), sr / 2.0)
+        )
+        o_pwr = float(pwr[:, (freqs >= o_lo) & (freqs < o_hi)].sum())
+        oct_bands[str(o_center)] = round(10.0 * float(np.log10(max(o_pwr, 1e-30) / tot_pwr_all)), 1)
+    pwr_act = pwr[act] if act.size else pwr
+    frame_tot = np.maximum(pwr_act.sum(axis=1), 1e-30)
+    center_hz = round(float(((pwr_act * freqs).sum(axis=1) / frame_tot).mean()), 1) if pwr_act.size else 0.0
+    if pwr_act.size:
+        csum_p = np.cumsum(pwr_act, axis=1) / frame_tot[:, None]
+        rolloff85_hz = round(float(freqs[np.argmax(csum_p >= 0.85, axis=1)].mean()), 1)
+    else:
+        rolloff85_hz = 0.0
+
     return {
         "available": True,
         "duration_s": round(dur_s, 3),
+        "overall_level_db": overall_level_db,
+        "octave_bands_db": oct_bands,
+        "spectral_center_hz": center_hz,
+        "spectral_rolloff85_hz": rolloff85_hz,
+        "register_bands_hz": {rname: [f0, f1] for rname, f0, f1 in _REGISTER_BANDS},
         "register_levels_db": reg_levels,
         "register_entries_s": reg_entries,
+        "coarse_register_bands_hz": {"low": [60.0, 240.0], "mid": [240.0, 460.0], "high": [500.0, 4000.0]},
         "coarse_register_entries_s": coarse_entries,
         "coarse_register_levels_db": coarse_db,
         "high_vs_lower_db": high_vs_lower_db,

@@ -110,7 +110,11 @@ def _measurements_block(measurements: Mapping[str, object] | None) -> str:
         "culture-neutral Hz, dBFS, ms, s and relative cents; times are relative to the clip):\n"
         f"```json\n{data}\n```\n"
         "Use the measurements only to ground and direct your attention. Report what you hear, "
-        "and say so when a measurement and your hearing disagree."
+        "and say so when a measurement and your hearing disagree. Because your audio input is "
+        "compressed to low-bitrate mono, high-frequency rolloff and upper-harmonic brightness "
+        "(>= 2 kHz) can be softened in what you hear: never assert that upper harmonics are bright "
+        "or uniformly open across voices when `octave_bands_db` or `spectral_rolloff85_hz` shows a "
+        "steep high-frequency drop—note the discrepancy explicitly."
     )
 
 

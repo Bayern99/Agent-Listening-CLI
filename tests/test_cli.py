@@ -1805,3 +1805,20 @@ def test_compare_lagged_res_probe_maps_to_b_time_base(tmp_path):
     assert pclaim["loci"][0]["input"] == "B"
     assert pclaim["loci"][0]["start"] == pytest.approx(2.5, abs=0.1)
     assert pclaim["loci"][0]["end"] == pytest.approx(3.5, abs=0.1)
+
+
+def test_hear_and_ask_include_octave_bands_and_bitrate_warning(tmp_path):
+    """hear/ask emit unambiguous octave-band metrics and warn the model of low-bitrate HF attenuation."""
+    wav = _sine(tmp_path / "a.wav", freq=440.0, seconds=1.5)
+    env, log = _env(
+        tmp_path, FAKE_GEMINI_REPLY=_reply(tmp_path, {"summary": "s", "answer": "ok", "claims": []})
+    )
+    proc = _run(["ask", str(wav), "describe tone colour"], env)
+    assert proc.returncode == 0, proc.stderr
+    ev = json.loads(proc.stdout)
+    prof = next(m["result"] for m in ev["measurements"] if m["kind"] == "acoustic-profile")
+    assert "octave_bands_db" in prof and "spectral_rolloff85_hz" in prof and "register_bands_hz" in prof
+    prompt_text = next(e["argv"][1] for e in read_log(log) if e["argv"][:1] == ["generate"])
+    assert "octave_bands_db" in prompt_text
+    assert "spectral_rolloff85_hz" in prompt_text
+    assert "low-bitrate mono" in prompt_text

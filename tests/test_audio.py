@@ -867,3 +867,26 @@ def test_diagnostic_residual_aligns_positive_and_negative_lag(tmp_path):
     assert tr_neg.duration_s == pytest.approx(3.0, abs=1e-2)
     res_neg, _ = sf.read(tr_neg.path)
     assert float(np.max(np.abs(res_neg))) < 1e-4
+
+
+def test_acoustic_profile_octave_bands_and_rolloff():
+    """acoustic_profile exposes unambiguous octave bands, rolloff85, centroid, RMS, and Hz band bounds."""
+    sr = 48000
+    t = np.arange(int(2.0 * sr)) / sr
+    open_sig = (
+        0.2 * np.sin(2 * np.pi * 220 * t)
+        + 0.15 * np.sin(2 * np.pi * 880 * t)
+        + 0.12 * np.sin(2 * np.pi * 3520 * t)
+    )
+    dull_sig = 0.2 * np.sin(2 * np.pi * 220 * t) + 0.15 * np.sin(2 * np.pi * 880 * t)
+    p_open = audio._profile_arrays(np.stack([open_sig, open_sig], axis=1), sr, 0.0)
+    p_dull = audio._profile_arrays(np.stack([dull_sig, dull_sig], axis=1), sr, 0.0)
+    expected_oct = {"63", "125", "250", "500", "1000", "2000", "4000", "8000", "16000"}
+    assert set(p_open["octave_bands_db"]) == expected_oct
+    assert p_open["register_bands_hz"]["high"] == [750.0, 2000.0]
+    assert p_open["register_bands_hz"]["air"] == [2000.0, 8000.0]
+    assert p_open["octave_bands_db"]["4000"] - p_dull["octave_bands_db"]["4000"] > 30.0
+    assert p_open["spectral_rolloff85_hz"] > 2500.0
+    assert p_dull["spectral_rolloff85_hz"] < 1200.0
+    assert p_open["spectral_center_hz"] > p_dull["spectral_center_hz"]
+    assert -25.0 < p_open["overall_level_db"] < -5.0
