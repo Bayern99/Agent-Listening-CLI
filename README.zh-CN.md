@@ -48,6 +48,6 @@ agent-listening check diff.json
 uv sync --locked && uv run ruff check && uv run ruff format --check && uv run mypy src && uv run lint-imports && uv run pytest -q
 ```
 
-- 架构与 SC Agent IDE 集成契约：[docs/architecture.zh-CN.md](docs/architecture.zh-CN.md)
+- 架构与 [Sone](https://github.com/Bayern99/sone) 集成：[docs/architecture.zh-CN.md](docs/architecture.zh-CN.md)
 - Agent 技能文档：[.agents/skills/agent-listening/SKILL.md](.agents/skills/agent-listening/SKILL.md)
 - 变更日志与许可：[CHANGELOG.md](CHANGELOG.md) · [CREDITS.md](CREDITS.md) · MIT [LICENSE](LICENSE)

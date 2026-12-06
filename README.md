@@ -48,6 +48,6 @@ Exit codes: `0` complete, `1` input/identity error, `2` usage, `3` provider fail
 uv sync --locked && uv run ruff check && uv run ruff format --check && uv run mypy src && uv run lint-imports && uv run pytest -q
 ```
 
-- Architecture & SC Agent IDE contract: [docs/architecture.md](docs/architecture.md)
+- Architecture & [Sone](https://github.com/Bayern99/sone) integration: [docs/architecture.md](docs/architecture.md)
 - Agent Skill: [.agents/skills/agent-listening/SKILL.md](.agents/skills/agent-listening/SKILL.md)
 - Changelog & Notices: [CHANGELOG.md](CHANGELOG.md) · [CREDITS.md](CREDITS.md) · MIT [LICENSE](LICENSE)

@@ -32,6 +32,6 @@ Use `--out FILE.json` (no-clobber), `--context FILE` only after listening blind,
 - `review`: Pass 1 is goal-blind with `acoustic-profile` (octave bands, rolloff, entries, tuning, resonance) and quantitative `stl-protect` monitoring over `brief.protect[].loci`; Pass 2 assesses goals (`unclear` = unaddressed).
 - `limitations`: check `MODEL_INPUT_MONO`, `MODEL_INPUT_REDUCED_RESOLUTION`, `MODEL_TIME_APPROXIMATE`, `CONTEXT_SUPPLIED`, `ORDER_INCONSISTENT_INTERCEPTED`, `MUSHRA_CALIBRATION_FAILED`.
 
-## SC Agent IDE
+## Sone Integration
 
-Bind evidence before acting: `node helpers/check-analysis.mjs ... --evidence <file>` (0 verified, 2 unverified, 1 failed). Machine evidence never replaces human Accept/Revise.
+With [`Bayern99/sone`](https://github.com/Bayern99/sone), pass `sc_capture` outputs (`mixPath` and `stem-<voice>.wav`) directly over files to `hear` / `review` / `compare --stem NAME=BEFORE:AFTER`, and verify hashes with `agent-listening check <file>`. Machine evidence informs `sc_play` / `sc_control` and never overrides Sone human locks (`LOCK_VIOLATION`) or human judgment.

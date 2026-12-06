@@ -60,16 +60,19 @@ Enforced by `lint-imports` + `tests/test_rules.py`:
 
 Known model channel ceiling: ~16 Kbps mono limits single-file polyphonic instrument-register ID (`choice/H` 18/27 = 66.7%, chance 27.8%).
 
-## SC Agent IDE Contract
+## Sone Integration
 
-Files are the only seam (no MCP/runtime coupling); consumer: `skills/sc-agent-ide-grounded/helpers/check-analysis.mjs`.
+Files are the only seam (no MCP or runtime coupling). [`Bayern99/sone`](https://github.com/Bayern99/sone) (`sc_capture`) captures frame-aligned `mix.wav` and per-voice `stem-<voice>.wav` into an OS temp directory in `< 100 ms` with zero workspace writes; `agent-listening` consumes them read-only and binds every evidence document by `sha256` / `pcm_sha256`.
 
 ```bash
-agent-listening review "$RUN/artifacts/out.wav" --brief brief.json --before "$PREV_RUN/artifacts/out.wav" \
-  --out "$PROJECT/analysis/$RUN_ID/review.evidence.json"
-node helpers/check-analysis.mjs --project-root "$PROJECT" --run "$RUN_ID" \
-  --artifact "sha256:<hash>" --analysis-root "$PROJECT/analysis/$RUN_ID" \
-  --evidence "$PROJECT/analysis/$RUN_ID/review.evidence.json"
+# Single live capture from Sone sc_capture (mixPath)
+agent-listening review "$NEXT/mix.wav" --brief brief.json --before "$PREV/mix.wav" --out review.json
+
+# Before/after edit with gray-box stem culprit localization (Zeller ddmin)
+agent-listening compare "$PREV/mix.wav" "$NEXT/mix.wav" \
+  --stem bass="$PREV/stem-bass.wav:$NEXT/stem-bass.wav" \
+  --stem lead="$PREV/stem-lead.wav:$NEXT/stem-lead.wav" --out diff.json
+agent-listening check diff.json
 ```
 
-Checker invariants: `schema == "agent-listening/evidence"`, `version == 1`, `status != "failed"`, `subject` (or `after` for `compare`) `sha256` matches both manifest and artifact (`SOURCE_HASH_MISMATCH` / `ARTIFACT_ROLE_MISMATCH` otherwise). `limitations` pass through. Legacy `0.2` `--receipt` path is unchanged.
+Evidence informs subsequent `sc_play` / `sc_control` (`xset`, per-voice `undo`) calls and never bypasses Sone human locks (`LOCK_VIOLATION`) or `read-only` authority.

@@ -60,16 +60,19 @@ cli ──► tasks ──► audio ────┐
 
 已知模型信道天花板：约 16 Kbps 单声道限制了单文件复调织体的乐器音区辨识上限（`choice/H` 18/27 = 66.7%，随机基线 27.8%）。
 
-## SC Agent IDE 集成契约
+## Sone 集成
 
-文件是唯一边界（无 MCP 或运行时耦合）；消费端为 `skills/sc-agent-ide-grounded/helpers/check-analysis.mjs`。
+文件是唯一边界（无 MCP 或运行时耦合）。[`Bayern99/sone`](https://github.com/Bayern99/sone) 的 `sc_capture` 在 `< 100 ms` 内向系统临时目录写出帧对齐的 `mix.wav` 与分轨 `stem-<voice>.wav`（不污染用户工作区）；`agent-listening` 以只读方式消费这些 WAV，并以 `sha256` / `pcm_sha256` 绑定每份证据文档。
 
 ```bash
-agent-listening review "$RUN/artifacts/out.wav" --brief brief.json --before "$PREV_RUN/artifacts/out.wav" \
-  --out "$PROJECT/analysis/$RUN_ID/review.evidence.json"
-node helpers/check-analysis.mjs --project-root "$PROJECT" --run "$RUN_ID" \
-  --artifact "sha256:<hash>" --analysis-root "$PROJECT/analysis/$RUN_ID" \
-  --evidence "$PROJECT/analysis/$RUN_ID/review.evidence.json"
+# 对 Sone sc_capture 捕获的 mixPath 做目标盲审
+agent-listening review "$NEXT/mix.wav" --brief brief.json --before "$PREV/mix.wav" --out review.json
+
+# 结合分轨做灰盒罪魁声部定位（Zeller ddmin）
+agent-listening compare "$PREV/mix.wav" "$NEXT/mix.wav" \
+  --stem bass="$PREV/stem-bass.wav:$NEXT/stem-bass.wav" \
+  --stem lead="$PREV/stem-lead.wav:$NEXT/stem-lead.wav" --out diff.json
+agent-listening check diff.json
 ```
 
-校验器不变量：`schema == "agent-listening/evidence"`、`version == 1`、`status != "failed"`，`subject`（`compare` 为 `after`）的 `sha256` 必须与 manifest 及产物一致（否则报 `SOURCE_HASH_MISMATCH` 或 `ARTIFACT_ROLE_MISMATCH`）；`limitations` 原样透传；兼容旧版 `0.2` `--receipt` 路径。
+听觉证据用于指导后续 `sc_play` / `sc_control`（`xset`、分轨 `undo`），绝不绕过 Sone 的人工锁定（`LOCK_VIOLATION`）与 `read-only` 权限。
