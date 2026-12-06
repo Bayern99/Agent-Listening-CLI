@@ -5,67 +5,33 @@ description: Listen to real rendered or recorded audio with the agent-listening 
 
 # Agent Listening
 
-`agent-listening` (1.x) sends audio to `gemini-4-hydrogen` through the `gemini-api` CLI and returns one
-JSON evidence document (`agent-listening/evidence` v1). Run `agent-listening doctor` once; exit 0 means
-the provider CLI and credential are ready.
+`agent-listening` (2.x) emits `agent-listening/evidence` v1 JSON using pure-NumPy signal verification plus VoI-gated `gemini-4-hydrogen` (`gemini-api`) probes. Check setup once with `agent-listening doctor` (exit 0 = ready).
 
-## Pick the task
+## Commands
 
 | Need | Command |
 | --- | --- |
-| What does this render sound like? | `agent-listening hear AUDIO [--focus 1:20-1:45]` |
-| One specific question | `agent-listening ask AUDIO "QUESTION" [--focus S-E]` |
-| What changed between two versions? | `agent-listening compare BEFORE AFTER [--question Q] [--probe-mode auto\|always\|never] [--mushra] [--stem NAME=A:B]` |
-| Close look at one sound, voice or passage | `agent-listening investigate AUDIO --focus S-E [--question Q]` |
-| Does the render meet the goals? | `agent-listening review AUDIO --brief brief.json [--before PREV]` |
+| Describe render | `agent-listening hear AUDIO [--focus S-E]` |
+| Targeted question | `agent-listening ask AUDIO "QUESTION" [--focus S-E]` |
+| Compare versions | `agent-listening compare A B [--probe-mode auto\|always\|never] [--counterbalance] [--mushra] [--stem NAME=A:B]` |
+| Inspect passage | `agent-listening investigate AUDIO --focus S-E [--question Q]` |
+| Review vs brief | `agent-listening review AUDIO --brief brief.json [--before PREV]` |
 
-Add `--out FILE.json` to save the evidence (no-clobber). Each listening call takes roughly 15–120 s, so
-listen only when the answer can change your next decision. Ask multiple-choice questions when you can;
-lettered options make answers comparable across revisions.
-
-A brief is human intent, written by the composer, never invented by you:
+Use `--out FILE.json` (no-clobber), `--context FILE` only after listening blind, and lettered options for comparable `ask` answers. Briefs carry human intent only:
 
 ```json
-{"goals": ["The second voice answers the first in imitation"],
- "protect": [{"text": "The low drone stays continuous", "loci": [{"start": 0, "end": 30}]}]}
+{"goals": ["Second voice answers first in imitation"],
+ "protect": [{"text": "Low drone stays continuous", "loci": [{"start": 0, "end": 30}]}]}
 ```
 
-## Source code as context
+## Reading Evidence
 
-`--context FILE` adds SuperCollider source or score text. Listen without context first: context can make
-the model report what the code intends instead of what the audio contains. Claims whose `basis` is
-`context` or `audio+context` reflect that text; weigh `audio` claims for perceptual questions.
-
-## Read the evidence
-
-1. `status`: `complete`, `partial` (dry run), or `failed` (see `error`; identity and measurements remain).
-2. `summary` / `answer`, then `claims`. Each claim has `loci` (input label, start, end in seconds of that
-   input), `aspect`, `scale` (event, phrase, section, work), optional `relation`, `basis`, `confidence`.
-3. Claim `status` comes from deterministic checks, never from the model:
-   - `contradicted`: the signal disagrees (a difference claimed on identical audio, or outside every measured
-     difference region). Discard it.
-   - `ungrounded`: no valid time locus. Treat as an unlocated impression.
-   - `consistent`: a deterministic check agrees. Still a model claim, not ground truth.
-   - `unchecked`: no deterministic check applies (most `hear`/`ask` claims).
-4. `limitations`: `MODEL_INPUT_MONO` means the model heard a mono mix (no stereo judgements);
-   `MODEL_TIME_APPROXIMATE` means times are approximate at the seconds scale; `CONTEXT_SUPPLIED` flags
-   possible priming.
-5. In `compare`, bit-identical inputs return zero claims without a model call. With default `--probe-mode auto`,
-   acoustically decidable edits (ERB/JND masking, phase-invariant spectral distance, DTW/cepstral timing,
-   log-frequency pitch shift, stationary narrowband resonance, HPSS/intermittency articulation, stereo image)
-   are diagnosed deterministically at USD 0 without a model call; VoI > 0 regions launch diagnostic-transformed
-   (`RES`/`BAND`/`SIDE`/`SLOW`) probes, and `--counterbalance` / `--mushra` hard-intercept inconsistent or
-   uncalibrated model claims. Optional `--stem NAME=BEFORE:AFTER` or `--stems-before`/`--stems-after` run
-   gray-box `ddmin` Delta Debugging to isolate culprit stems without changing the single-file black-box path.
-6. `review` listens without the brief; its `assessments` come from a text-only pass over non-contradicted
-   listening claims, deterministic acoustic profile claims, and quantitative STL protection monitoring
-   (`stl-protect`) over `brief.protect[].loci`. `unclear` means no claim addressed the goal, not that it failed.
-
-Model timestamps and absolute pitch names remain approximate. Before a change depends on a perceptual model
-claim, confirm it with a focused `investigate`, a `compare` against the previous render, or the human.
+- `status`: `complete` | `partial` (`--dry-run`) | `failed` (check `error`; identity & measurements stay valid).
+- Claim `status` (derived deterministically): discard `contradicted`; treat `ungrounded` as unlocated; `consistent` agrees with a check (still not ground truth); `unchecked` has no deterministic check.
+- `compare` (`--probe-mode auto`): PCM-identical, near-null, phase-only, and acoustically decidable edits finish deterministically at $0 (< 1 s). VoI > 0 triggers diagnostic-transformed probes (`RES`, `BAND_A/B`, `SIDE_A/B`, `SLOW_A/B`). `--counterbalance` and `--mushra` hard-intercept inconsistent or uncalibrated model claims.
+- `review`: Pass 1 is goal-blind with `acoustic-profile` (octave bands, rolloff, entries, tuning, resonance) and quantitative `stl-protect` monitoring over `brief.protect[].loci`; Pass 2 assesses goals (`unclear` = unaddressed).
+- `limitations`: check `MODEL_INPUT_MONO`, `MODEL_INPUT_REDUCED_RESOLUTION`, `MODEL_TIME_APPROXIMATE`, `CONTEXT_SUPPLIED`, `ORDER_INCONSISTENT_INTERCEPTED`, `MUSHRA_CALIBRATION_FAILED`.
 
 ## SC Agent IDE
 
-Write evidence into the run's analysis directory and bind it to the render before reading conclusions:
-`node helpers/check-analysis.mjs ... --evidence <file>` (exit 0 verified, 2 unverified, 1 failed).
-Machine evidence never replaces the human Accept/Revise decision.
+Bind evidence before acting: `node helpers/check-analysis.mjs ... --evidence <file>` (0 verified, 2 unverified, 1 failed). Machine evidence never replaces human Accept/Revise.

@@ -432,7 +432,7 @@ def test_run_records_what_it_ran_on(tmp_path, one_scenario, caller):
     decide.run(tmp_path / "run", CLI, FAKE, caller(), conditions=("source",))
     manifest = json.loads((tmp_path / "run" / "manifest.json").read_text())
     assert manifest["configuration_sha256"] == reg.config_hash(reg.current(one_scenario))
-    assert manifest["tool_version"] == "1.0.0" and manifest["provider_cli_version"] == "0.4.5"
+    assert manifest["tool_version"] == "2.0.0" and manifest["provider_cli_version"] == "0.4.5"
     assert manifest["model"] == {"caller": "gemini-4-hydrogen", "listening": "gemini-4-hydrogen"}
     assert manifest["conditions"] == ["source"]
     for kind in ("defect", "control"):

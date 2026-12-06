@@ -1286,6 +1286,7 @@ def _diagnose_difference_regions(
     spectral: Mapping[str, Any],
     erb: Mapping[str, Any],
     stereo: Mapping[str, Any],
+    duration_diff_s: float = 0.0,
 ) -> tuple[list[dict[str, Any]], bool]:
     """Diagnose every audible non-phase-only difference region with bounded memory."""
     spec_regions = list(spectral.get("regions", ())) if isinstance(spectral.get("regions"), list) else []
@@ -1294,14 +1295,17 @@ def _diagnose_difference_regions(
     spec_global = bool(spectral.get("global_change"))
     erb_global = bool(erb.get("global_change"))
     st_global = bool(stereo.get("global_change"))
+    spec_max = float(spectral.get("max_distance_db", 0.0) or 0.0)
     erb_max = float(erb.get("max_margin_db", 0.0) or 0.0)
 
-    # Pure phase re-render: waveform global, spectral/ERB/stereo all empty
-    if wf_global and not spec_regions and not erb_regions and not st_regions:
+    # Phase-only difference: no spectral, ERB, or stereo change above JND.
+    no_perceptual = not (spec_regions or erb_regions or st_regions or spec_global or erb_global or st_global)
+    phase_only = no_perceptual and (wf_global or (spec_max < 1.0 and erb_max <= 0.0))
+    if phase_only and duration_diff_s <= 0.1:
         return [], False
 
     candidates: list[tuple[float, float, float]] = []
-    if not wf_global:
+    if not wf_global and not phase_only:
         for r in wf_regions:
             if "only_in" not in r:
                 candidates.append((float(r["start"]), float(r["end"]), erb_max))
@@ -1523,6 +1527,7 @@ def signal_difference(a: Input, b: Input) -> Measurement:
         spectral,
         erb,
         stereo,
+        duration_diff_s=abs(a.format.frames - b.format.frames) / sr,
     )
     return Measurement(
         id="signal-difference",

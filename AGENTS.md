@@ -1,12 +1,8 @@
 # AGENTS.md
 
-Agent Listening turns real audio into time-located, checked listening evidence for composing agents.
-SC Agent IDE is the primary consumer. Read [docs/architecture.md](docs/architecture.md) before changing
-behaviour, contracts or dependencies; it holds the design, the acceptance criteria and the SC Agent IDE contract.
+Source of truth is executable: [`pyproject.toml`](pyproject.toml), [`tests/test_rules.py`](tests/test_rules.py), [`src/agent_listening/evidence-1.schema.json`](src/agent_listening/evidence-1.schema.json), and [`docs/architecture.md`](docs/architecture.md).
 
 ## Gate
-
-Run before handing back any change:
 
 ```bash
 uv sync --locked
@@ -16,23 +12,12 @@ uv run lint-imports
 uv run pytest -q
 ```
 
-A change is done when the gate is green and, for behaviour changes, the installed wheel was exercised
-through the real CLI (`uv build`, install into a fresh venv, run the command on real audio).
+Behaviour changes also require: `uv build` (wheel < 150 KB), install into a fresh venv, exercise the CLI on real audio, and keep `mutmut` on `src/agent_listening/evidence.py` ≥ 80%.
 
-## Extending the product
+## Rules
 
-- One CLI, one evidence contract (`src/agent_listening/evidence-1.schema.json`), one Skill
-  (`.agents/skills/agent-listening/SKILL.md`). A contract change bumps the version and updates the SC Agent
-  IDE checker in the same release.
-- Module boundaries are enforced by Import Linter (`pyproject.toml`) and `tests/test_rules.py`. When a rule
-  blocks you, change the design, not the rule; when an AI-made mistake recurs, add the cheapest permanent
-  check that would have caught it (API shape, type, rule test, unit test, then evaluation).
-- Perception claims are judged by the evaluation in `eval/`, never by the listening model itself. Ground truth
-  comes from original sources and construction recipes; audio stays in `$AGENT_LISTENING_EVAL_DIR`, outside git.
-- Comments carry only protocol, math, licensing or platform facts the code cannot express.
-
-## Issues and labels
-
-Issues and verification records live in GitHub Issues/PRs for `Bayern99/Agent-Listening-CLI` (`gh`).
-Triage labels: `needs-triage`, `needs-info`, `ready-for-agent`, `ready-for-human`, `wontfix`.
-Domain vocabulary: [docs/architecture.md §3.1](docs/architecture.md#31-concepts-the-whole-vocabulary).
+- Single CLI (`agent-listening`), single schema (`evidence-1.schema.json`), single Skill (`.agents/skills/agent-listening/SKILL.md`). Bump schema version and update SC Agent IDE `check-analysis.mjs` together if the contract changes.
+- Fix designs, never relax `lint-imports` or `tests/test_rules.py`. Runtime deps stay `numpy` + `soundfile` only; no Western key/meter/12-TET schema fields.
+- Judge perception claims only via `eval/` ground truth (recipes/original sources, audio in `$AGENT_LISTENING_EVAL_DIR` outside git), never by the listening model. Lock `eval/thresholds.json` before holdout.
+- Comments carry only protocol, math, licensing, or platform facts.
+- Issues/PRs: `Bayern99/Agent-Listening-CLI` (`needs-triage`, `needs-info`, `ready-for-agent`, `ready-for-human`, `wontfix`).

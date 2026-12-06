@@ -6,7 +6,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 import soundfile as sf
-from hypothesis import HealthCheck, given, settings
+from hypothesis import HealthCheck, example, given, settings
 from hypothesis import strategies as st
 
 from agent_listening import audio
@@ -411,6 +411,7 @@ def test_spectral_identical_inputs(tmp_path):
     st.floats(min_value=150.0, max_value=1200.0),
     st.integers(min_value=0, max_value=999),
 )
+@example(174.625, 0)
 @settings(max_examples=12, deadline=None, suppress_health_check=[HealthCheck.function_scoped_fixture])
 def test_adversarial_zero_false_positive_nearnull_and_phase(tmp_path, freq, seed):
     """Adversarial property: -100 dBFS noise, polarity flip, and all-pass never trigger audible_change."""

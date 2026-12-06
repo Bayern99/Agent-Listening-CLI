@@ -75,7 +75,7 @@ def _sample_evidence() -> evidence.Evidence:
         version=evidence.VERSION,
         task="hear",
         status="complete",
-        tool=evidence.Tool("agent-listening", "1.0.0"),
+        tool=evidence.Tool("agent-listening", "2.0.0"),
         created_at="2026-11-15T00:00:00+00:00",
         inputs=(
             evidence.Input(
