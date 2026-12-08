@@ -33,6 +33,45 @@ uv tool install git+https://github.com/Bayern99/Agent-Listening-CLI
 agent-listening doctor
 ```
 
+## Give this to your agent
+
+Copy and paste the block below to have a coding agent install the CLI, install the skill, verify the environment offline, and learn when to invoke it.
+
+````text
+Set up `agent-listening` in this workspace and verify it works end to end. Execute steps 1 through 4 in order. Do not skip a step until its completion criterion passes.
+
+1. Install the CLI and skill.
+   - Install or upgrade the CLI:
+     `uv tool install --upgrade git+https://github.com/Bayern99/Agent-Listening-CLI`
+     If `agent-listening` is not on `PATH` afterward, add `uv`'s tool bin directory (typically `~/.local/bin`) to `PATH` or run `uv tool update-shell`.
+   - Install the workspace skill:
+     `mkdir -p .agents/skills/agent-listening && curl -fsSL https://raw.githubusercontent.com/Bayern99/Agent-Listening-CLI/main/.agents/skills/agent-listening/SKILL.md -o .agents/skills/agent-listening/SKILL.md`
+   - Done when: `agent-listening --version` prints `agent-listening 2.` and `.agents/skills/agent-listening/SKILL.md` is non-empty.
+
+2. Check provider tools and credentials.
+   - Run `agent-listening doctor`.
+   - If `gemini-api` is missing or unsupported, install `gemini-api` 0.4.x (`curl -fsSL https://raw.githubusercontent.com/google-gemini/gemini-api-cli/main/scripts/install.sh | bash`) and re-run `agent-listening doctor`.
+   - Check Tier 1 readiness without printing any secret: `test -n "${GEMINI_API_KEY:-}" && echo "tier1=enabled" || echo "tier1=fallback"`. `doctor` checks Tier 2 (`gemini-api` keyring or `GEMINI_API_KEY`); setting `GEMINI_API_KEY` additionally activates Tier 1 (`gemini-decision-1` atomic verification and conformal selection).
+   - Done when: `agent-listening doctor` exits 0 with `"supported": true` and `"credential": "configured"`. If credentials are missing, stop and ask the user to run `gemini-api auth login` (and optionally export `GEMINI_API_KEY`) instead of writing keys into the repository.
+
+3. Run an offline end-to-end smoke check (zero API calls).
+   - Create `SMOKE_DIR=$(mktemp -d)`, export `AGENT_LISTENING_CACHE="$SMOKE_DIR/cache"`, write a 1-second 440 Hz 16-bit mono 44.1 kHz WAV at `"$SMOKE_DIR/tone.wav"` using Python stdlib (`wave`, `struct`, `math`), and run:
+     - `agent-listening identify "$SMOKE_DIR/tone.wav"`
+     - `agent-listening compare "$SMOKE_DIR/tone.wav" "$SMOKE_DIR/tone.wav" --out "$SMOKE_DIR/diff.json"`
+     - `agent-listening check "$SMOKE_DIR/diff.json"`
+     - `agent-listening hear "$SMOKE_DIR/tone.wav" --dry-run --out "$SMOKE_DIR/hear.json"`
+     - `agent-listening check "$SMOKE_DIR/hear.json"`
+   - Remove `"$SMOKE_DIR"` after verification.
+   - Done when: every command exits 0, `diff.json` has `"status": "complete"` and zero claims, `hear.json` has `"status": "partial"`, and both `check` calls pass.
+
+4. Operating rules for future audio tasks.
+   - Read `.agents/skills/agent-listening/SKILL.md` whenever you need to hear a render, ask about a passage, compare two versions, inspect a time span, or review audio against a brief. Use `agent-listening <cmd> --help` for flags.
+   - Keep original audio files read-only and save evidence with `--out FILE.json`.
+   - Listen blind first; pass `--context FILE` only after a blind pass. Keep `brief.json` strictly to human-stated goals and protections.
+   - Act on `consistent` claims, inspect `unchecked` claims, and discard `contradicted` or `ungrounded` claims.
+   - Report the installed version, `doctor` status, whether `GEMINI_API_KEY` is active for Tier 1, and the smoke check results.
+````
+
 ## CLI
 
 ```bash

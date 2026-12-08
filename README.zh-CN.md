@@ -33,6 +33,45 @@ uv tool install git+https://github.com/Bayern99/Agent-Listening-CLI
 agent-listening doctor
 ```
 
+## 复制给你的 Agent
+
+将下面整段提示词直接复制给你的编程 Agent，它会自动完成 CLI 与技能安装、环境检查、零费用离线冒烟验证，并按规则在后续音频任务中调用。
+
+````text
+在当前工作区配置 `agent-listening` 并完成端到端验证。按顺序执行第 1 到第 4 步，每一步必须满足完成标准后再进入下一步。
+
+1. 安装 CLI 与技能文件。
+   - 安装或升级 CLI：
+     `uv tool install --upgrade git+https://github.com/Bayern99/Agent-Listening-CLI`
+     若安装后找不到 `agent-listening`，将 `uv` 的工具目录（默认 `~/.local/bin`）加入 `PATH` 或运行 `uv tool update-shell`。
+   - 安装工作区技能文件：
+     `mkdir -p .agents/skills/agent-listening && curl -fsSL https://raw.githubusercontent.com/Bayern99/Agent-Listening-CLI/main/.agents/skills/agent-listening/SKILL.md -o .agents/skills/agent-listening/SKILL.md`
+   - 完成标准：`agent-listening --version` 输出 `agent-listening 2.`，且 `.agents/skills/agent-listening/SKILL.md` 非空。
+
+2. 检查模型工具与凭证状态。
+   - 运行 `agent-listening doctor`。
+   - 如果缺少 `gemini-api` 或版本不受支持，安装 `gemini-api` 0.4.x（`curl -fsSL https://raw.githubusercontent.com/google-gemini/gemini-api-cli/main/scripts/install.sh | bash`）后重新运行 `agent-listening doctor`。
+   - 不打印密钥值，用布尔命令检查 Tier 1 状态：`test -n "${GEMINI_API_KEY:-}" && echo "tier1=enabled" || echo "tier1=fallback"`。`doctor` 检查 Tier 2 凭证（`gemini-api` 系统钥匙串或 `GEMINI_API_KEY`）；设置 `GEMINI_API_KEY` 会同时启用 Tier 1（`gemini-decision-1` 原子验真与共形选择性预测）。
+   - 完成标准：`agent-listening doctor` 退出码为 0，且输出 `"supported": true` 与 `"credential": "configured"`。若缺少凭证，请停下来请用户运行 `gemini-api auth login`（并按需导出 `GEMINI_API_KEY`），不要把密钥写入仓库。
+
+3. 执行零 API 费用的离线冒烟验证。
+   - 创建 `SMOKE_DIR=$(mktemp -d)` 并设置 `AGENT_LISTENING_CACHE="$SMOKE_DIR/cache"`，用 Python 标准库（`wave`、`struct`、`math`）在 `"$SMOKE_DIR/tone.wav"` 生成 1 秒 440 Hz 16-bit 单声道 44.1 kHz WAV 文件，并依次运行：
+     - `agent-listening identify "$SMOKE_DIR/tone.wav"`
+     - `agent-listening compare "$SMOKE_DIR/tone.wav" "$SMOKE_DIR/tone.wav" --out "$SMOKE_DIR/diff.json"`
+     - `agent-listening check "$SMOKE_DIR/diff.json"`
+     - `agent-listening hear "$SMOKE_DIR/tone.wav" --dry-run --out "$SMOKE_DIR/hear.json"`
+     - `agent-listening check "$SMOKE_DIR/hear.json"`
+   - 验证完成后删除 `"$SMOKE_DIR"`。
+   - 完成标准：上述每条命令退出码均为 0，`diff.json` 为 `"status": "complete"` 且包含 0 条断言，`hear.json` 为 `"status": "partial"`，两次 `check` 均通过。
+
+4. 后续音频任务执行规范。
+   - 凡涉及听取渲染音频、就某个乐段提问、对比两个版本、检查指定时间区间或对照简报审查音频时，先读取 `.agents/skills/agent-listening/SKILL.md`。具体参数通过 `agent-listening <cmd> --help` 查询。
+   - 原始音频文件保持只读，使用 `--out FILE.json` 写出证据文件。
+   - 先盲听再补充上下文，仅在盲听后传入 `--context FILE`。`brief.json` 只记录人类明确提出的目标与保护项。
+   - 采信 `consistent` 断言，复核 `unchecked` 断言，丢弃 `contradicted` 与 `ungrounded` 断言。
+   - 最后汇报已安装版本、`doctor` 结果、当前环境是否已启用 Tier 1（`GEMINI_API_KEY`）以及离线冒烟验证结果。
+````
+
 ## 命令速查
 
 ```bash
