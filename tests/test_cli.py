@@ -57,7 +57,7 @@ def test_version():
     env, _ = _env(Path.cwd())
     proc = _run(["--version"], env)
     assert proc.returncode == 0
-    assert proc.stdout.strip() == "agent-listening 2.0.0"
+    assert proc.stdout.strip() == "agent-listening 2.1.0"
 
 
 def test_hear_emits_valid_evidence(tmp_path):
@@ -1822,3 +1822,483 @@ def test_hear_and_ask_include_octave_bands_and_bitrate_warning(tmp_path):
     assert "octave_bands_db" in prompt_text
     assert "spectral_rolloff85_hz" in prompt_text
     assert "low-bitrate mono" in prompt_text
+
+
+def test_three_tier_conformal_ask_and_dual_channel_context_attribution(tmp_path):
+    """Tier 1 conformal selective prediction resolves high-confidence choices and strips text-only claims."""
+    import http.server
+    import threading
+
+    mode = {"direct": True}
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length", "0"))
+            body = json.loads(self.rfile.read(length).decode("utf-8"))
+            qs = body.get("questions", {})
+            inputs = body.get("input", [])
+            has_audio = any(isinstance(b, dict) and b.get("type") == "audio" for b in inputs)
+            answers = {}
+            for qk, qspec in qs.items():
+                if qspec.get("type") == "choice" and qk == "choice_q":
+                    probs = (
+                        {"A": 0.82, "B": 0.08, "C": 0.06, "D": 0.04}
+                        if mode["direct"]
+                        else {"A": 0.32, "B": 0.28, "C": 0.22, "D": 0.18}
+                    )
+                    answers[qk] = {
+                        "type": "choice",
+                        "choice": "A",
+                        "probabilities": probs,
+                        "confidence": probs["A"],
+                    }
+                elif qspec.get("type") == "choice":
+                    # Review Pass 2 conformal verdict
+                    probs = {"met": 0.85, "partly": 0.05, "not-met": 0.05, "unclear": 0.05}
+                    answers[qk] = {
+                        "type": "choice",
+                        "choice": "met",
+                        "probabilities": probs,
+                        "confidence": 0.85,
+                    }
+                else:
+                    # Dual-channel attribution: audio does not support, text-only strongly supports
+                    p = 0.15 if has_audio else 0.92
+                    answers[qk] = {"type": "noul", "noul": p, "confidence": max(p, 1.0 - p)}
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(
+                json.dumps(
+                    {
+                        "answers": answers,
+                        "usage": {
+                            "total_input_tokens": 50,
+                            "input_tokens_by_modality": [{"modality": "audio", "tokens": 20}],
+                            "total_output_tokens": 0,
+                        },
+                    }
+                ).encode("utf-8")
+            )
+
+        def log_message(self, format, *args):
+            pass
+
+    server = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        url = f"http://127.0.0.1:{server.server_address[1]}/v1beta/decisions"
+        wav = _sine(tmp_path / "a.wav", seconds=2.0)
+        ctx = tmp_path / "notes.txt"
+        ctx.write_text("The composer intended a detuned bass.", encoding="utf-8")
+        reply_file = _reply(
+            tmp_path,
+            {
+                "summary": "heard detuned bass",
+                "answer": "A. Violin",
+                "claims": [
+                    {
+                        "text": "detuned bass heard",
+                        "aspect": "tuning",
+                        "scale": "work",
+                        "loci": [{"clip": "A", "start": 0.0, "end": 2.0}],
+                        "relation": "none",
+                        "basis": "audio",
+                        "confidence": "high",
+                    }
+                ],
+            },
+        )
+        # 1. High-confidence conformal direct choice -> 0 generative calls, 0 output tokens
+        env1, log1 = _env(
+            tmp_path,
+            GEMINI_API_KEY="k-test",
+            AGENT_LISTENING_DECISIONS_URL=url,
+            FAKE_GEMINI_REPLY=reply_file,
+        )
+        p1 = _run(["ask", str(wav), "Highest line? A. Violin B. Clarinet C. Sax D. Bassoon"], env1)
+        assert p1.returncode == 0, p1.stderr
+        ev1 = json.loads(p1.stdout)
+        assert ev1["answer"].startswith("A.")
+        assert ev1["producer"]["usage"]["output_tokens"] == 0
+        assert ev1["producer"]["interaction_ids"] == []
+        assert "CONFORMAL_SELECTIVE_PREDICTION" in ev1["limitations"]
+        assert [e for e in read_log(log1) if e["argv"][:1] == ["generate"]] == []
+
+        # 2. Low-confidence choice escalates to Tier 2 and Tier 1-Post strips text-only basis to context
+        mode["direct"] = False
+        log2 = tmp_path / "fake2.log"
+        env2 = {**env1, "FAKE_GEMINI_LOG": str(log2)}
+        p2 = _run(
+            ["ask", str(wav), "Highest line? A. Violin B. Clarinet C. Sax D. Bassoon", "--context", str(ctx)],
+            env2,
+        )
+        assert p2.returncode == 0, p2.stderr
+        ev2 = json.loads(p2.stdout)
+        assert len([e for e in read_log(log2) if e["argv"][:1] == ["generate"]]) == 1
+        assert ev2["claims"][0]["basis"] == "context"
+        assert "DECISION_POST_ATOMIC_CHECK" in ev2["limitations"]
+
+        # 3. Review Pass 2 uses Tier 1 conformal assessment (1 generative Pass 1 call, 0 Pass 2 output)
+        brief_p = tmp_path / "brief.json"
+        brief_p.write_text(json.dumps({"goals": ["Keep tone clean"]}), encoding="utf-8")
+        log3 = tmp_path / "fake3.log"
+        env3 = {**env1, "FAKE_GEMINI_LOG": str(log3)}
+        p3 = _run(["review", str(wav), "--brief", str(brief_p)], env3)
+        assert p3.returncode == 0, p3.stderr
+        ev3 = json.loads(p3.stdout)
+        assert len([e for e in read_log(log3) if e["argv"][:1] == ["generate"]]) == 1
+        assert ev3["assessments"][0]["verdict"] == "met"
+        assert "CONFORMAL_SELECTIVE_PREDICTION" in ev3["limitations"]
+
+        # 4. Structural choice questions never bypass Tier 2 even when Decision-1 has high confidence
+        mode["direct"] = True
+        log4 = tmp_path / "fake4.log"
+        env4 = {**env1, "FAKE_GEMINI_LOG": str(log4)}
+        p4 = _run(
+            [
+                "ask",
+                str(wav),
+                "Which best describes the texture? "
+                "A. Melody with chords B. Imitative counterpoint C. Solo D. Chords",
+            ],
+            env4,
+        )
+        assert p4.returncode == 0, p4.stderr
+        ev4 = json.loads(p4.stdout)
+        assert len([e for e in read_log(log4) if e["argv"][:1] == ["generate"]]) == 1
+        assert "CONFORMAL_SELECTIVE_PREDICTION" not in ev4["limitations"]
+
+        # 5. Non-CB compare --probe-mode always --context runs dual-channel context attribution + symmetry
+        wav_b = _sine(tmp_path / "b.wav", freq=660.0, seconds=2.0)
+        cmp_dir = tmp_path / "cmp"
+        cmp_dir.mkdir()
+        cmp_reply = _reply(
+            cmp_dir,
+            {
+                "summary": "detuned bass changed",
+                "claims": [
+                    {
+                        "text": "detuned bass changed",
+                        "aspect": "tuning",
+                        "scale": "work",
+                        "loci": [{"clip": "A", "start": 0.0, "end": 2.0}],
+                        "relation": "differs",
+                        "basis": "audio",
+                        "confidence": "high",
+                    }
+                ],
+            },
+        )
+        log5 = tmp_path / "fake5.log"
+        env5 = {**env1, "FAKE_GEMINI_LOG": str(log5), "FAKE_GEMINI_REPLY": cmp_reply}
+        p5 = _run(
+            ["compare", str(wav), str(wav_b), "--probe-mode", "always", "--context", str(ctx)],
+            env5,
+        )
+        assert p5.returncode == 0, p5.stderr
+        ev5 = json.loads(p5.stdout)
+        assert ev5["claims"][0]["basis"] == "context"
+        assert "DECISION_POST_ATOMIC_CHECK" in ev5["limitations"]
+        assert any(
+            ch["name"] == "atomic-decision-check" and "swap=" in ch["detail"]
+            for ch in ev5["claims"][0]["checks"]
+        )
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_hear_band_modulation_metrics_emit_zero_blinding_leak(tmp_path):
+    """Band modulation measurements on multi-band audio emit zero 'masked' wording."""
+    sr = 48000
+    t = np.arange(int(4.0 * sr)) / sr
+    env_pulse = np.exp(-3.5 * ((t * 2.0) % 1.0))
+    sig = (
+        0.10 * env_pulse * np.sin(2 * np.pi * 60.0 * t)
+        + 0.25 * np.sin(2 * np.pi * 160.0 * t)
+        + 0.05 * env_pulse * np.sin(2 * np.pi * 1000.0 * t)
+    )
+    wav = tmp_path / "sub.wav"
+    sf.write(str(wav), np.stack([sig, sig], axis=1), sr, subtype="PCM_16")
+    env, _ = _env(tmp_path)
+    p = _run(["hear", str(wav)], env)
+    assert p.returncode == 0, p.stderr
+    assert "masked" not in p.stdout.lower()
+    ev = json.loads(p.stdout)
+    prof = next(m["result"] for m in ev["measurements"] if m["kind"] == "acoustic-profile")
+    assert prof["band_voice_clarity"]["sub_bass"] == "articulated"
+    assert prof["band_voice_clarity"]["low"] == "steady"
+    mod_claims = [c for c in ev["claims"] if c["origin"] == "measurement" and c["id"] == "m_mod"]
+    assert len(mod_claims) == 1
+    assert "sub_bass (40-90 Hz)" in mod_claims[0]["text"]
+    assert "articulated" in mod_claims[0]["text"]
+
+
+def test_structural_choice_skips_pre_choice_and_long_atomic_check_is_bounded(tmp_path):
+    """Structural choice questions skip Tier 1-Pre choice; Tier 1-Post caps long audio to RoI excerpts."""
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+    from threading import Thread
+
+    from agent_listening import audio, evidence, tasks
+
+    sr = 16000
+    dur_s = 70.0
+    t = np.arange(int(dur_s * sr)) / sr
+    sig = (0.25 * np.sin(2 * np.pi * 440.0 * t)).astype(np.float32)
+    wav = tmp_path / "long.wav"
+    sf.write(str(wav), sig, sr, subtype="PCM_16")
+
+    seen_calls: list[dict[str, object]] = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: object) -> None:
+            return
+
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length", "0"))
+            body = json.loads(self.rfile.read(length).decode("utf-8"))
+            seen_calls.append(body)
+            qs = body["questions"]
+            answers: dict[str, object] = {}
+            for qk, qv in qs.items():
+                if qv["type"] == "choice":
+                    keys = list(qv["criteria"].keys())
+                    answers[qk] = {"type": "choice", "probabilities": {k: 1.0 / len(keys) for k in keys}}
+                else:
+                    answers[qk] = {"type": "noul", "noul": 0.72}
+            resp = json.dumps({"answers": answers, "usage": {"total_input_tokens": 120}}).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(resp)))
+            self.end_headers()
+            self.wfile.write(resp)
+
+    server = HTTPServer(("127.0.0.1", 0), Handler)
+    port = server.server_address[1]
+    thread = Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        env, _ = _env(
+            tmp_path,
+            GEMINI_API_KEY="test-key",
+            AGENT_LISTENING_DECISIONS_URL=f"http://127.0.0.1:{port}/v1beta/decisions",
+            FAKE_GEMINI_REPLY=_reply(
+                tmp_path,
+                {
+                    "summary": "Four voices in counterpoint",
+                    "answer": "C. 4",
+                    "claims": [
+                        {
+                            "text": "Four contrapuntal voices enter sequentially",
+                            "aspect": "texture",
+                            "scale": "phrase",
+                            "loci": [{"clip": "A", "start": 5.0, "end": 12.0}],
+                            "relation": "none",
+                            "basis": "audio",
+                            "confidence": "high",
+                        }
+                    ],
+                },
+            ),
+        )
+        p = _run(
+            ["ask", str(wav), "How many voices sound in this fugue? A. 2 B. 3 C. 4 D. 5"],
+            env,
+        )
+        assert p.returncode == 0, p.stderr
+        # Structural choice question must NOT trigger a 'choice' decision call
+        assert all(all(qv["type"] != "choice" for qv in call["questions"].values()) for call in seen_calls)
+        # Tier 1-Post atomic check must bound audio length to <=35s instead of resending 70s full clip
+        inp = audio.identify(wav, "A", "subject")
+        full_tr = audio.wire_transport(inp, tmp_path / "cache", None)
+        claim = evidence.make_claim(
+            id="c0",
+            origin="model",
+            text="voice enters early",
+            aspect="texture",
+            scale="phrase",
+            loci=(evidence.Locus(input="A", start=5.0, end=12.0),),
+            relation=None,
+            basis="audio",
+            confidence="high",
+        )
+        bounded = tasks._bounded_atomic_transports(
+            [full_tr], [claim], {"A": inp}, tasks.Options(cache_dir=tmp_path / "cache")
+        )
+        assert bounded
+        assert sum(tr.duration_s for tr in bounded) <= 35.0
+        assert all(tr.duration_s < 20.0 for tr in bounded)
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_hear_focus_scopes_band_modulation_claim(tmp_path):
+    """hear --focus scopes the m_mod measurement claim locus and scale to the focused span."""
+    sr = 48000
+    t = np.arange(int(6.0 * sr)) / sr
+    env_pulse = np.exp(-3.5 * ((t * 2.0) % 1.0))
+    sig = 0.15 * env_pulse * np.sin(2 * np.pi * 60.0 * t) + 0.2 * np.sin(2 * np.pi * 250.0 * t)
+    wav = tmp_path / "focus_mod.wav"
+    sf.write(str(wav), np.stack([sig, sig], axis=1), sr, subtype="PCM_16")
+    env, _ = _env(tmp_path)
+    p = _run(["hear", str(wav), "--focus", "1.0-3.0"], env)
+    assert p.returncode == 0, p.stderr
+    ev = json.loads(p.stdout)
+    mod_claims = [c for c in ev["claims"] if c["origin"] == "measurement" and c["id"] == "m_mod"]
+    assert len(mod_claims) == 1
+    assert mod_claims[0]["scale"] == "phrase"
+    assert mod_claims[0]["loci"] == [{"input": "A", "start": 1.0, "end": 3.0}]
+
+
+def test_bounded_atomic_transports_aligns_paired_inputs_symmetrically(tmp_path):
+    """Long two-input atomic check aligns B to A's localized span identically under A<->B swap."""
+    from agent_listening import audio, evidence, tasks
+
+    sr = 8000
+    dur_s = 60.0
+    t = np.arange(int(dur_s * sr)) / sr
+    pa, pb = tmp_path / "a60.wav", tmp_path / "b60.wav"
+    sf.write(str(pa), (0.2 * np.sin(2 * np.pi * 440.0 * t)).astype(np.float32), sr, subtype="PCM_16")
+    sf.write(str(pb), (0.2 * np.sin(2 * np.pi * 442.0 * t)).astype(np.float32), sr, subtype="PCM_16")
+    ia = audio.identify(pa, "A", "before")
+    ib = audio.identify(pb, "B", "after")
+    cache = tmp_path / "cache"
+    tra = audio.wire_transport(ia, cache, None)
+    trb = audio.wire_transport(ib, cache, None)
+    # Claim has a localized locus only on A (no locus on B)
+    claim = evidence.make_claim(
+        id="c0",
+        origin="model",
+        text="pitch shift around 40s",
+        aspect="pitch",
+        scale="event",
+        loci=(evidence.Locus(input="A", start=40.0, end=46.0),),
+        relation="differs",
+        basis="audio",
+        confidence="high",
+    )
+    opts = tasks.Options(cache_dir=cache)
+    ab = tasks._bounded_atomic_transports([tra, trb], [claim], {"A": ia, "B": ib}, opts)
+    ba = tasks._bounded_atomic_transports([trb, tra], [claim], {"A": ia, "B": ib}, opts)
+    assert [tr.input for tr in ab] == ["A", "B"]
+    assert [tr.input for tr in ba] == ["B", "A"]
+    assert ab[0].offset_s == pytest.approx(39.0, abs=0.1)
+    assert ab[1].offset_s == pytest.approx(ab[0].offset_s, abs=0.1)
+    assert ba[0].offset_s == pytest.approx(ab[1].offset_s, abs=0.1)
+    assert ba[1].offset_s == pytest.approx(ab[0].offset_s, abs=0.1)
+
+
+def test_compare_mushra_non_cb_screens_follow_up_claims(tmp_path):
+    """Failed Tier 1 multi-anchor MUSHRA in non-CB compare intercepts follow-up claims and summaries."""
+    import hashlib
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+    from threading import Thread
+
+    from agent_listening import audio
+
+    sr = 16000
+    t = np.arange(int(6.0 * sr)) / sr
+    sig_a = 0.25 * np.sin(2 * np.pi * 440.0 * t)
+    sig_b = sig_a.copy()
+    sig_b[int(2.0 * sr) : int(3.0 * sr)] *= 0.2
+    pa, pb = tmp_path / "ma.wav", tmp_path / "mb.wav"
+    sf.write(str(pa), sig_a.astype(np.float32), sr, subtype="PCM_16")
+    sf.write(str(pb), sig_b.astype(np.float32), sr, subtype="PCM_16")
+
+    # Compute expected C1/C2 so Tier 2 MUSHRA passes while Tier 1 multi-anchor MUSHRA fails
+    inp_a = audio.identify(pa, "A", "before")
+    diff = audio.signal_difference(inp_a, audio.identify(pb, "B", "after"))
+    reg0 = diff.result["regions"][0]
+    lo = max(0.0, float(reg0["start"]) - 1.0)
+    hi = min(inp_a.format.duration_s, float(reg0["start"]) + 9.0)
+    ref_first = (hashlib.sha256(f"{inp_a.sha256}:{lo:.2f}:{hi:.2f}".encode()).digest()[0] % 2) == 0
+    exp_ref, exp_anc = ("C1", "C2") if ref_first else ("C2", "C1")
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: object) -> None:
+            return
+
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length", "0"))
+            body = json.loads(self.rfile.read(length).decode("utf-8"))
+            answers: dict[str, object] = {}
+            for qk, qv in body["questions"].items():
+                if qv["type"] == "score":
+                    # Flat score (2.0) fails ref-strictly-top and hp_1800-strictly-bottom
+                    answers[qk] = {"type": "score", "score": 2.0}
+                else:
+                    answers[qk] = {"type": "noul", "noul": 0.8}
+            resp = json.dumps({"answers": answers, "usage": {"total_input_tokens": 50}}).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(resp)))
+            self.end_headers()
+            self.wfile.write(resp)
+
+    server = HTTPServer(("127.0.0.1", 0), Handler)
+    port = server.server_address[1]
+    thread = Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        main_reply = {
+            "summary": "main unchanged",
+            "claims": [],
+            "hidden_ref_label": exp_ref,
+            "hidden_anchor_label": exp_anc,
+        }
+        fu_reply = {
+            "summary": "follow-up summary that must be intercepted",
+            "claims": [
+                {
+                    "text": "level dropped at 2-3s",
+                    "aspect": "dynamics",
+                    "scale": "event",
+                    "loci": [{"clip": "A", "start": 0.0, "end": 1.0}],
+                    "relation": "differs",
+                    "basis": "audio",
+                    "confidence": "high",
+                }
+            ],
+            "hidden_ref_label": exp_ref,
+            "hidden_anchor_label": exp_anc,
+        }
+        env, _ = _env(
+            tmp_path,
+            GEMINI_API_KEY="test-key",
+            AGENT_LISTENING_DECISIONS_URL=f"http://127.0.0.1:{port}/v1beta/decisions",
+            FAKE_GEMINI_REPLIES=_replies_env(tmp_path, [main_reply, fu_reply]),
+        )
+        p = _run(["compare", str(pa), str(pb), "--probe-mode", "always", "--mushra"], env)
+        assert p.returncode == 0, p.stderr
+        ev = json.loads(p.stdout)
+        assert ev["claims"] == []
+        assert any(lim.startswith("MUSHRA_CALIBRATION_FAILED:") for lim in ev["limitations"])
+        assert "MUSHRA calibration failure" in ev["summary"]
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_ask_long_perceptual_skips_full_wire_encoding(tmp_path):
+    """Long (>90s) perceptual ask uses RoI excerpts directly without encoding an unused full-file MP3."""
+    sr = 8000
+    t = np.arange(int(100.0 * sr)) / sr
+    wav = tmp_path / "long100.wav"
+    sf.write(str(wav), (0.25 * np.sin(2 * np.pi * 440.0 * t)).astype(np.float32), sr, subtype="PCM_16")
+    env, _ = _env(
+        tmp_path,
+        FAKE_GEMINI_REPLY=_reply(
+            tmp_path,
+            {"summary": "steady pulse", "answer": "A. Steady", "claims": []},
+        ),
+    )
+    p = _run(["ask", str(wav), "Does this have a steady pulse? A. Steady B. Free"], env)
+    assert p.returncode == 0, p.stderr
+    derived = Path(env["AGENT_LISTENING_CACHE"]) / "derived"
+    files = [f.name for f in derived.iterdir()]
+    assert files
+    assert not any("-wire-full-" in name for name in files)
+    assert all("-wire-excerpt-" in name for name in files)

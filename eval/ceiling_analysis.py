@@ -11,6 +11,7 @@ Usage: uv run --with scipy eval/ceiling_analysis.py --run holdout-v2 --baseline 
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import math
 import statistics
@@ -192,8 +193,10 @@ def summarize_run(run_dir: Path, split: str, manifest: dict, run_codec: bool) ->
     change_rows: list[dict] = []
     null_rows: list[dict] = []
     cb_rows: list[dict] = []
+    choice_rows: list[dict] = []
     wall_compare: list[float] = []
     wall_all: list[float] = []
+    wall_by_task: dict[str, list[float]] = defaultdict(list)
     total_calls = 0
     in_tok = 0
     out_tok = 0
@@ -218,6 +221,7 @@ def summarize_run(run_dir: Path, split: str, manifest: dict, run_codec: bool) ->
                 if log_path.exists():
                     w = float(json.loads(log_path.read_text()).get("wall_s") or 0.0)
                     wall_all.append(w)
+                    wall_by_task[case["task"]].append(w)
                     if case["task"] == "compare":
                         wall_compare.append(w)
 
@@ -228,7 +232,54 @@ def summarize_run(run_dir: Path, split: str, manifest: dict, run_codec: bool) ->
                         if "max_margin_db" in erb:
                             erb_max = erb["max_margin_db"]
 
-                if truth["kind"] == "change" and cond == "H":
+                if truth["kind"] == "choice" and cond == "H":
+                    conformal_p: float | None = None
+                    atomic_ps: list[float] = []
+                    for c_item in ev.get("claims", []):
+                        if c_item.get("origin") != "model":
+                            continue
+                        for chk in c_item.get("checks", []):
+                            cname = chk.get("name")
+                            detail = str(chk.get("detail") or "")
+                            if cname == "conformal-selective" and "p=" in detail:
+                                with contextlib.suppress(ValueError):
+                                    p_c = float(detail.split("p=", 1)[1].split(",")[0].rstrip(")"))
+                                    conformal_p = p_c if conformal_p is None else max(conformal_p, p_c)
+                            elif cname == "atomic-decision-check" and "p_audio=" in detail:
+                                with contextlib.suppress(ValueError):
+                                    p_a = float(detail.split("p_audio=", 1)[1].split(",")[0].split()[0])
+                                    atomic_ps.append(p_a)
+                    if conformal_p is not None:
+                        conf_val = conformal_p
+                        conf_src = "conformal-selective"
+                    elif atomic_ps:
+                        conf_val = sum(atomic_ps) / len(atomic_ps)
+                        conf_src = "atomic-decision-check"
+                    else:
+                        conf_map = {"high": 0.70, "medium": 0.50, "low": 0.30}
+                        m_confs = [
+                            conf_map.get(str(c_item.get("confidence")), 0.30)
+                            for c_item in ev.get("claims", [])
+                            if c_item.get("origin") == "model"
+                        ]
+                        conf_val = (sum(m_confs) / len(m_confs)) if m_confs else 0.30
+                        conf_src = "model-self-report"
+                    choice_rows.append(
+                        {
+                            "case": case["id"],
+                            "family": (
+                                case["id"].rsplit("-ask-", 1)[-1]
+                                if "-ask-" in case["id"]
+                                else case["id"].split("-")[0]
+                            ),
+                            "expected": truth["answer"],
+                            "predicted": sc["letter"] or "NONE",
+                            "correct": bool(sc["correct"]),
+                            "confidence": round(conf_val, 3),
+                            "confidence_source": conf_src,
+                        }
+                    )
+                elif truth["kind"] == "change" and cond == "H":
                     entry: dict = {
                         "case": case["id"],
                         "change": truth["change"],
@@ -291,6 +342,68 @@ def summarize_run(run_dir: Path, split: str, manifest: dict, run_codec: bool) ->
             )
         cat_curve[cat] = cat_entry
 
+    # Choice confusion matrix, per-family breakdown, and selective-prediction risk-coverage curve
+    conf_matrix: dict[str, dict[str, int]] = {}
+    by_choice_fam: dict[str, list[dict]] = defaultdict(list)
+    for r in choice_rows:
+        row_m = conf_matrix.setdefault(r["expected"], {})
+        row_m[r["predicted"]] = row_m.get(r["predicted"], 0) + 1
+        by_choice_fam[r["family"]].append(r)
+    choice_by_family = {
+        fam: wilson(sum(x["correct"] for x in items), len(items))
+        for fam, items in sorted(by_choice_fam.items())
+    }
+    articulation_loopback: list[dict] = []
+    if run_codec:
+        with tempfile.TemporaryDirectory() as td_art:
+            tmp_art = Path(td_art)
+            for case in corpus.cases():
+                if (split != "all" and case["split"] != split) or not case["id"].endswith(
+                    "-investigate-articulation"
+                ):
+                    continue
+                rec = case["inputs"][0]
+                edit_path = Path(manifest[recipe_key(rec)]["path"])
+                orig_key = recipe_key({"op": "bach10-mix", "piece": rec["piece"]})
+                if orig_key in manifest:
+                    orig_path = Path(manifest[orig_key]["path"])
+                    articulation_loopback.append(
+                        {
+                            "case": case["id"],
+                            "instrument": rec.get("instrument"),
+                            "span": rec.get("span"),
+                            **codec_survival(orig_path, edit_path, rec["span"], tmp_art),
+                        }
+                    )
+    risk_coverage: list[dict[str, float | int]] = []
+    selective_breakdown: dict[str, dict[str, float | int]] = {}
+    if choice_rows:
+        for thresh in (0.0, 0.40, 0.50, 0.60, 0.65, 0.70, 0.75):
+            cov = [r for r in choice_rows if r["confidence"] >= thresh]
+            n_cov = len(cov)
+            acc = (sum(r["correct"] for r in cov) / n_cov) if n_cov else 0.0
+            risk_coverage.append(
+                {
+                    "threshold": thresh,
+                    "covered": n_cov,
+                    "total": len(choice_rows),
+                    "coverage": round(n_cov / len(choice_rows), 3),
+                    "accuracy": round(acc, 3),
+                    "risk": round(1.0 - acc, 3) if n_cov else 0.0,
+                }
+            )
+        for src_key in ("conformal-selective", "atomic-decision-check", "model-self-report"):
+            sub = [r for r in choice_rows if r.get("confidence_source") == src_key]
+            if sub:
+                acc_s = sum(r["correct"] for r in sub) / len(sub)
+                selective_breakdown[src_key] = {
+                    "covered": len(sub),
+                    "total": len(choice_rows),
+                    "coverage": round(len(sub) / len(choice_rows), 3),
+                    "accuracy": round(acc_s, 3),
+                    "risk": round(1.0 - acc_s, 3),
+                }
+
     cb_flags = [f for r in cb_rows for f in r["order_consistent"]]
     usd = in_tok / 1e6 * PRICE_PER_M["input"] + out_tok / 1e6 * PRICE_PER_M["output"]
     return {
@@ -301,13 +414,21 @@ def summarize_run(run_dir: Path, split: str, manifest: dict, run_codec: bool) ->
         "sdt_raw": sdt_stats(hits, n_sig, fas_raw, n_noise),
         "counterbalance_order_consistency": wilson(sum(cb_flags), len(cb_flags)),
         "per_category_2afc_curve": cat_curve,
+        "choice_confusion_matrix": conf_matrix,
+        "choice_by_family": choice_by_family,
+        "choice_risk_coverage": risk_coverage,
+        "choice_selective_breakdown": selective_breakdown,
+        "bach10_articulation_opus16k_loopback": articulation_loopback,
         "missed_cases": [r for r in change_rows if not r["detected"]],
         "null_cases": null_rows,
         "cost": {
             "total_model_calls": total_calls,
+            "input_tokens": in_tok,
+            "output_plus_thought_tokens": out_tok,
             "estimated_usd": round(usd, 3),
             "wall_compare_s": median_ci(wall_compare),
             "wall_all_s": median_ci(wall_all),
+            "wall_by_task_s": {t: median_ci(ws) for t, ws in sorted(wall_by_task.items())},
         },
         "per_case_change": change_rows,
     }

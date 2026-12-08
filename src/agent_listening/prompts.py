@@ -106,15 +106,21 @@ def _measurements_block(measurements: Mapping[str, object] | None) -> str:
         return ""
     data = json.dumps(measurements, ensure_ascii=False, sort_keys=True)
     return (
-        "\nDeterministic acoustic measurements of this clip (computed from the signal, not heard; "
-        "culture-neutral Hz, dBFS, ms, s and relative cents; times are relative to the clip):\n"
+        "\nDeterministic acoustic measurements and diagnostic cues for this clip (computed from the signal, "
+        "not heard; culture-neutral Hz, dBFS, ms, s and relative cents; times are relative to the clip):\n"
         f"```json\n{data}\n```\n"
         "Use the measurements only to ground and direct your attention. Report what you hear, "
-        "and say so when a measurement and your hearing disagree. Because your audio input is "
-        "compressed to low-bitrate mono, high-frequency rolloff and upper-harmonic brightness "
-        "(>= 2 kHz) can be softened in what you hear: never assert that upper harmonics are bright "
-        "or uniformly open across voices when `octave_bands_db` or `spectral_rolloff85_hz` shows a "
-        "steep high-frequency drop—note the discrepancy explicitly."
+        "and say so when a measurement and your hearing disagree. Note that `band_modulation_db` (p90/p10 "
+        "envelope modulation depth) and `band_voice_clarity` distinguish active pulsing or moving lines "
+        "(`articulated`, >=5.5 dB) from continuous steady energy (`steady`, <=3.0 dB), even when a sub-bass "
+        "(40-90 Hz) or upper-register (650-3000 Hz) voice sits at a lower RMS than louder foundation bands. "
+        "Because your audio input is compressed to low-bitrate mono, quiet sub-bass fundamentals (40-90 Hz) "
+        "and upper harmonics (>= 2 kHz) are often heavily attenuated in what you hear: when "
+        "`band_voice_clarity` rates `sub_bass` or `high` as `articulated` (>=5.5 dB) yet you do not hear it "
+        "clearly in the compressed audio, explicitly report that measurement and codec-attenuation limit "
+        "instead of asserting that the register is absent or that fewer voices exist; likewise, never assert "
+        "that upper harmonics are bright or uniformly open across voices when `octave_bands_db` or "
+        "`spectral_rolloff85_hz` shows a steep high-frequency drop—note the discrepancy explicitly."
     )
 
 

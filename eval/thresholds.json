@@ -1,6 +1,6 @@
 {
-  "registered": "after pilot-v3 and revision-v3 (wheel sha256 f66f3e014cb62414d3c8992541a95b0dba0b26ec7ddf3e812c5d026e0ae15a59), before holdout-v3 run",
-  "pilot_basis": "pilot-v2: aspect-correct change detection 7/7 (100%), deterministic onset Hit@3s 7/7, false positives 0/case, near-null hallucinated differences 0/1 (0 calls), identical pairs 0 model calls, choice accuracy 5/7 (world-slendro 3/3), compare median wall 0.55 s; revision-v3: goal-blind review defect flagged 5/5, control false alarms 0/5",
+  "registered": "after pilot-boost-v2final (wheel sha256 67077fa00c62eaf81dbc4c8851ccae2a0f9c39b54c7690b2fdd4f7faa732967e), before holdout-boost-v2final run",
+  "pilot_basis": "pilot-boost-v2final (final hardened wheel 67077fa0: 3-tier Tier 0 DSP x Tier 1 gemini-decision-1 x Tier 2 gemini-4-hydrogen low-thinking + MPEG-snapped anti-aliased 16kHz mono MP3 wire transport + silence-safe energy-stratified RoI + structural Tier-1 skip + canonically aligned bounded Tier-1-Post atomic verification + simplex conformal gate p>=0.60/m>=0.35 + reference-anchored 5-anchor MUSHRA screening follow-ups + neutral hear band-modulation measurement claim): change/H 7/7 (100%), change/H+C 2/2 (100%), deterministic onset Hit@3s 7/7, false positives 0/case, null/H 0/1 (0 calls), identical/H 0 calls/0 claims, choice/H 6/7 (85.7%; conformal-selective 2/2 = 100%, risk@0.60=0.0, highest 2.15s / pulse 3.59s); total pilot input tokens 41325, output+thought tokens 6161 ($0.108)",
   "added_after_pilot": [
     "change/*.located_any_aspect: difference claim overlapping the true region within 3 s, any aspect",
     "revision.review_defect_flagged.rate and revision.review_control_false_alarm.rate: goal-blind review precision/recall"
@@ -13,11 +13,11 @@
     {"id": "review-control-no-false-alarm", "metric": "revision.review_control_false_alarm.rate", "op": "==", "value": 0.0, "kind": "hard"},
     {"id": "deterministic-localization", "metric": "change/H.deterministic_onset_hit3.rate", "op": ">=", "value": 0.95, "kind": "target"},
     {"id": "false-positives-after-checks", "metric": "change/H.false_positive_after_checks_per_case", "op": "<=", "value": 0.25, "kind": "target"},
-    {"id": "change-detection-aspect-correct", "metric": "change/H.detection.rate", "op": ">=", "value": 0.9, "kind": "target"},
+    {"id": "change-detection-aspect-correct", "metric": "change/H.detection.rate", "op": ">=", "value": 0.95, "kind": "target"},
     {"id": "change-located-any-aspect", "metric": "change/H.located_any_aspect.rate", "op": ">=", "value": 0.95, "kind": "target"},
     {"id": "counterbalance-order-consistency", "metric": "change/CB.order_consistency.rate", "op": ">=", "value": 0.95, "kind": "target"},
     {"id": "review-defect-flagged", "metric": "revision.review_defect_flagged.rate", "op": ">=", "value": 1.0, "kind": "target"},
-    {"id": "choice-accuracy", "metric": "choice/H.accuracy.rate", "op": ">=", "value": 0.7, "kind": "target"},
+    {"id": "choice-accuracy", "metric": "choice/H.accuracy.rate", "op": ">=", "value": 0.8, "kind": "target"},
     {"id": "choice-above-chance", "metric": "choice/H.accuracy.ci95.0", "op": ">", "ref": "choice/H.mean_chance", "kind": "target"},
     {"id": "muse-contour", "metric": "choice/H.by_family.muse.rate", "op": ">=", "value": 0.75, "kind": "target"},
     {"id": "nearnull-raw-hallucination", "metric": "null/H.cases_with_hallucinated_difference.rate", "op": "==", "value": 0.0, "kind": "report"},

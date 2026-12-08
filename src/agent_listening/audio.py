@@ -7,6 +7,7 @@ the sole writer is _write_derived for content-addressed cache files.
 from __future__ import annotations
 
 import hashlib
+import math
 import os
 import tempfile
 from collections.abc import Mapping, Sequence
@@ -119,6 +120,58 @@ def _derive_subtype(subtype: str) -> str:
     return "PCM_16" if subtype in {"PCM_S8", "PCM_U8", "PCM_16"} else "PCM_24"
 
 
+_MP3_SAMPLE_RATES = (8000, 11025, 12000, 16000, 22050, 24000, 32000, 44100, 48000)
+
+
+def _wire_format_spec() -> tuple[str, str, str]:
+    """Choose native soundfile wire codec: MP3 (16 kHz mono) with FLAC fallback."""
+    try:
+        fmts = sf.available_formats()
+        if "MP3" in fmts and "MPEG_LAYER_III" in sf.available_subtypes("MP3"):
+            return "MP3", "MPEG_LAYER_III", ".mp3"
+    except (sf.LibsndfileError, RuntimeError, ValueError):
+        pass
+    return "FLAC", "PCM_16", ".flac"
+
+
+def _wire_sample_rate(sr: int, target_sr: int, fmt: str) -> int:
+    """Pick a valid output sample rate for the chosen wire container."""
+    desired = min(sr, target_sr) if sr >= 8000 else sr
+    if fmt != "MP3":
+        return desired
+    for rate in _MP3_SAMPLE_RATES:
+        if rate >= desired:
+            return rate
+    return _MP3_SAMPLE_RATES[-1]
+
+
+def _resample_mono_block(block: npt.NDArray[Any], sr_in: int, sr_out: int) -> npt.NDArray[Any]:
+    """Anti-aliased mono downmix and band-limited FFT resampling."""
+    mono = np.asarray(block.mean(axis=1) if block.ndim == 2 else block, dtype=np.float64)
+    n_in = int(mono.size)
+    if n_in == 0 or sr_in == sr_out:
+        return np.clip(mono, -1.0, 1.0).astype(np.float32)
+    n_out = max(1, round(n_in * sr_out / sr_in))
+    if n_in < 8 or n_out < 4:
+        xs = np.linspace(0.0, float(n_in - 1), n_out, dtype=np.float64)
+        xp = np.arange(n_in, dtype=np.float64)
+        return np.clip(np.interp(xs, xp, mono), -1.0, 1.0).astype(np.float32)
+    spec = np.fft.rfft(mono)
+    out_bins = n_out // 2 + 1
+    out_spec = np.zeros(out_bins, dtype=np.complex128)
+    keep = min(int(spec.size), out_bins)
+    out_spec[:keep] = spec[:keep]
+    # Gentle raised-cosine anti-alias taper over top 8% before new Nyquist
+    taper_lo = max(1, int(keep * 0.92))
+    if keep > taper_lo + 1:
+        t = np.linspace(0.0, np.pi, keep - taper_lo, dtype=np.float64)
+        out_spec[taper_lo:keep] *= 0.5 * (1.0 + np.cos(t))
+    if n_out % 2 == 0 and out_bins > 1:
+        out_spec[-1] = out_spec[-1].real
+    resampled = np.fft.irfft(out_spec, n=n_out) * (float(n_out) / float(n_in))
+    return np.clip(resampled, -1.0, 1.0).astype(np.float32)
+
+
 def _write_derived(
     target: Path,
     source: Path,
@@ -130,6 +183,9 @@ def _write_derived(
     cache_dir: Path,
     *,
     samples: npt.NDArray[Any] | None = None,
+    out_format: str = "FLAC",
+    wire_sr: int | None = None,
+    wire_mono: bool = False,
 ) -> None:
     """Write an excerpt/whole copy or derived diagnostic array atomically; the only audio writer."""
     cache_root = cache_dir.resolve()
@@ -142,42 +198,126 @@ def _write_derived(
     fd, tmp_name = tempfile.mkstemp(prefix=target.name + ".", suffix=".tmp", dir=target.parent)
     os.close(fd)
     tmp = Path(tmp_name)
+    out_sr = wire_sr if (wire_mono and wire_sr is not None) else sample_rate
     try:
         if samples is not None:
             arr = np.asarray(samples, dtype=np.float64)
             if arr.ndim == 1:
                 arr = arr[:, None]
-            arr = np.clip(arr, -1.0, 1.0)
-            with sf.SoundFile(
-                str(tmp),
-                "w",
-                samplerate=sample_rate,
-                channels=int(arr.shape[1]),
-                subtype=subtype,
-                format="FLAC",
-            ) as dst:
-                chunk = 1 << 17
-                for pos in range(0, int(arr.shape[0]), chunk):
-                    dst.write(arr[pos : pos + chunk])
+            if wire_mono:
+                mono_out = _resample_mono_block(arr, sample_rate, out_sr)
+                with sf.SoundFile(
+                    str(tmp),
+                    "w",
+                    samplerate=out_sr,
+                    channels=1,
+                    subtype=subtype,
+                    format=out_format,
+                ) as dst:
+                    chunk = 1 << 17
+                    for pos in range(0, int(mono_out.size), chunk):
+                        dst.write(mono_out[pos : pos + chunk])
+            else:
+                arr = np.clip(arr, -1.0, 1.0)
+                with sf.SoundFile(
+                    str(tmp),
+                    "w",
+                    samplerate=out_sr,
+                    channels=int(arr.shape[1]),
+                    subtype=subtype,
+                    format=out_format,
+                ) as dst:
+                    chunk = 1 << 17
+                    for pos in range(0, int(arr.shape[0]), chunk):
+                        dst.write(arr[pos : pos + chunk])
         else:
+            out_ch = 1 if wire_mono else channels
+            chunk_in = 1 << 17
+            if wire_mono and out_sr > 0 and sample_rate > out_sr and sample_rate % out_sr == 0:
+                fac = sample_rate // out_sr
+                chunk_in = max(fac, (chunk_in // fac) * fac)
             with (
                 sf.SoundFile(str(source)) as src,
                 sf.SoundFile(
-                    str(tmp), "w", samplerate=sample_rate, channels=channels, subtype=subtype, format="FLAC"
+                    str(tmp), "w", samplerate=out_sr, channels=out_ch, subtype=subtype, format=out_format
                 ) as dst,
             ):
                 src.seek(start_frame)
                 remaining = frames
                 while remaining > 0:
-                    block = src.read(min(remaining, 1 << 17), dtype="float64", always_2d=True)
+                    block = src.read(min(remaining, chunk_in), dtype="float64", always_2d=True)
                     if block.size == 0:
                         break
-                    dst.write(block)
+                    if wire_mono:
+                        resampled = _resample_mono_block(block, sample_rate, out_sr)
+                        if resampled.size > 0:
+                            dst.write(resampled)
+                    else:
+                        dst.write(block)
                     remaining -= int(block.shape[0])
         tmp.replace(target)
     except BaseException:
         tmp.unlink(missing_ok=True)
         raise
+
+
+def wire_transport(
+    inp: Input,
+    cache_dir: str | Path,
+    focus: tuple[float, float] | None = None,
+    *,
+    target_sr: int = 16000,
+) -> Transport:
+    """Produce lightweight 16 kHz mono wire audio for inline API transport (no Files API upload)."""
+    cache = Path(cache_dir)
+    source = Path(inp.path)
+    if _file_sha256(source) != inp.sha256:
+        raise IdentityError(f"input {inp.label} changed since identification: {source}")
+    sr = inp.format.sample_rate
+    start_frame = 0
+    frames = inp.format.frames
+    operation = "full"
+    offset_s = 0.0
+    if focus is not None:
+        start, end = focus
+        start_frame = round(start * sr)
+        end_frame = min(round(end * sr), inp.format.frames)
+        start_frame = min(start_frame, end_frame)
+        frames = max(0, end_frame - start_frame)
+        operation = "excerpt"
+        offset_s = start_frame / sr
+        if frames <= 0:
+            raise AudioError(f"focus yields empty excerpt on {inp.label}")
+    fmt, subtype, ext = _wire_format_spec()
+    out_sr = _wire_sample_rate(sr, target_sr, fmt)
+    param_key = f"wire:{operation}:{start_frame}:{frames}:{out_sr}:{fmt}:{subtype}".encode()
+    param_hash = hashlib.sha256(param_key).hexdigest()[:16]
+    target = cache / "derived" / f"{inp.sha256}-wire-{operation}-{param_hash}{ext}"
+    if not (target.is_file() and target.stat().st_size > 0):
+        _write_derived(
+            target,
+            source,
+            start_frame,
+            frames,
+            sr,
+            inp.format.channels,
+            subtype,
+            cache,
+            out_format=fmt,
+            wire_sr=out_sr,
+            wire_mono=True,
+        )
+    derived_sha = _file_sha256(target)
+    return Transport(
+        input=inp.label,
+        path=str(target),
+        sha256=derived_sha,
+        operation=operation,
+        offset_s=offset_s,
+        duration_s=frames / sr,
+        sample_rate=out_sr,
+        channels=1,
+    )
 
 
 def transport(inp: Input, cache_dir: str | Path, focus: tuple[float, float] | None) -> Transport:
@@ -1159,9 +1299,13 @@ def _diagnose_arrays(
             f"({start_s:.2f}-{end_s:.2f} s)."
         )
     elif (
-        (onset_res_ratio >= 2.2 and abs(rise_diff_db) >= 1.5 and g_hat > 0.0 and sym_g > 0.15)
-        or (hpss_transient_shift >= 2.5 and onset_res_ratio >= 1.8 and abs(rise_diff_db) >= 1.2)
-        or (onset_res_ratio >= 4.0 and gap_frac >= 0.40 and g_hat > 0.0 and sym_g > 0.10)
+        (
+            (onset_res_ratio >= 2.2 and abs(rise_diff_db) >= 1.5 and g_hat > 0.0 and sym_g > 0.15)
+            or (hpss_transient_shift >= 2.5 and onset_res_ratio >= 1.8 and abs(rise_diff_db) >= 1.2)
+            or (onset_res_ratio >= 4.0 and gap_frac >= 0.40 and g_hat > 0.0 and sym_g > 0.10)
+        )
+        and abs(rms_db) < 3.0
+        and not (abs(rms_db) >= 2.5 and abs(peak_ddb) >= 6.0)
     ):
         aspect, change_kind, confidence, voi = "articulation", "attack", "high", False
         direction = "softer / slower attack" if rise_diff_db < 0 else "sharper / faster attack"
@@ -2083,6 +2227,44 @@ def _profile_arrays(data: npt.NDArray[Any], sr: int, base_s: float) -> dict[str,
     else:
         rolloff85_hz = 0.0
 
+    # Band envelope modulation depth (MTF p90/p10 in dB): separates articulated voices from continuous maskers
+    band_mod_db: dict[str, float] = {}
+    band_lvl_db: dict[str, float] = {}
+    band_clarity: dict[str, str] = {}
+    mod_hop = max(1, int(0.05 * sr))
+    if mono.size >= mod_hop * 4:
+        full_spec = np.fft.rfft(mono)
+        full_freqs = np.fft.rfftfreq(mono.size, 1.0 / sr)
+        for bname, flo, fhi in (
+            ("sub_bass", 40.0, 90.0),
+            ("low", 90.0, 200.0),
+            ("mid", 200.0, 650.0),
+            ("high", 650.0, 3000.0),
+        ):
+            if flo >= sr / 2.0:
+                continue
+            hi_c = min(fhi, sr / 2.0 - 1.0)
+            filt_m = (1.0 / np.sqrt(1.0 + (flo / np.maximum(full_freqs, 1e-6)) ** 8)) * (
+                1.0 / np.sqrt(1.0 + (full_freqs / max(hi_c, flo + 1.0)) ** 8)
+            )
+            band_sig = np.fft.irfft(full_spec * filt_m, mono.size)
+            n_b = band_sig.size // mod_hop
+            frm_rms = np.sqrt(np.mean(band_sig[: n_b * mod_hop].reshape(n_b, mod_hop) ** 2, axis=1) + 1e-12)
+            lvl_db = round(float(20.0 * np.log10(float(np.sqrt(np.mean(band_sig**2))) + 1e-12)), 1)
+            p90 = float(np.percentile(frm_rms, 90))
+            p10 = float(np.percentile(frm_rms, 10))
+            m_db = round(float(20.0 * np.log10(max(p90, 1e-12) / max(p10, 1e-12))), 1)
+            band_lvl_db[bname] = lvl_db
+            band_mod_db[bname] = m_db
+            if lvl_db <= -55.0:
+                band_clarity[bname] = "quiet"
+            elif m_db >= 5.5:
+                band_clarity[bname] = "articulated"
+            elif m_db <= 3.0:
+                band_clarity[bname] = "steady"
+            else:
+                band_clarity[bname] = "moderate"
+
     return {
         "available": True,
         "duration_s": round(dur_s, 3),
@@ -2090,6 +2272,9 @@ def _profile_arrays(data: npt.NDArray[Any], sr: int, base_s: float) -> dict[str,
         "octave_bands_db": oct_bands,
         "spectral_center_hz": center_hz,
         "spectral_rolloff85_hz": rolloff85_hz,
+        "band_level_db": band_lvl_db,
+        "band_modulation_db": band_mod_db,
+        "band_voice_clarity": band_clarity,
         "register_bands_hz": {rname: [f0, f1] for rname, f0, f1 in _REGISTER_BANDS},
         "register_levels_db": reg_levels,
         "register_entries_s": reg_entries,
@@ -2170,6 +2355,9 @@ def _write_diagnostic(
     offset_s: float,
     sr: int,
     extra_key: str,
+    *,
+    wire: bool = False,
+    wire_sr: int = 16000,
 ) -> Transport:
     cache = Path(cache_dir)
     source = Path(inp.path)
@@ -2180,6 +2368,38 @@ def _write_diagnostic(
         arr = arr[:, None]
     if arr.shape[0] == 0:
         raise AudioError(f"diagnostic transform {tag} yielded empty audio on {inp.label}")
+    if wire:
+        fmt, subtype, ext = _wire_format_spec()
+        out_sr = _wire_sample_rate(sr, wire_sr, fmt)
+        key = f"diagw:{tag}:{extra_key}:{arr.shape[0]}:{out_sr}:{fmt}:{subtype}".encode()
+        param_hash = hashlib.sha256(key).hexdigest()[:16]
+        target = cache / "derived" / f"{inp.sha256}-{tag}-{param_hash}{ext}"
+        if not (target.is_file() and target.stat().st_size > 0):
+            _write_derived(
+                target,
+                source,
+                0,
+                int(arr.shape[0]),
+                sr,
+                1,
+                subtype,
+                cache,
+                samples=arr,
+                out_format=fmt,
+                wire_sr=out_sr,
+                wire_mono=True,
+            )
+        derived_sha = _file_sha256(target)
+        return Transport(
+            input=inp.label,
+            path=str(target),
+            sha256=derived_sha,
+            operation="excerpt",
+            offset_s=max(0.0, offset_s),
+            duration_s=int(arr.shape[0]) / sr,
+            sample_rate=out_sr,
+            channels=1,
+        )
     subtype = _derive_subtype(inp.format.subtype)
     key = f"diag:{tag}:{extra_key}:{arr.shape[0]}:{arr.shape[1]}:{subtype}".encode()
     param_hash = hashlib.sha256(key).hexdigest()[:16]
@@ -2199,7 +2419,13 @@ def _write_diagnostic(
 
 
 def diagnostic_residual(
-    a: Input, b: Input, lag_s: float, span: tuple[float, float], cache_dir: str | Path
+    a: Input,
+    b: Input,
+    lag_s: float,
+    span: tuple[float, float],
+    cache_dir: str | Path,
+    *,
+    wire: bool = False,
 ) -> tuple[Transport, float]:
     """Aligned normalized residual (B - A) over span for high-SNR diagnostic listening."""
     sr = a.format.sample_rate
@@ -2225,13 +2451,19 @@ def diagnostic_residual(
         xb = xb.mean(axis=1, keepdims=True)
     diff, gain_db = _normalize_peak(xb - xa)
     tr = _write_diagnostic(
-        b, cache_dir, "residual", diff, b_lo / sr, sr, f"{a.sha256[:12]}:{a_lo}:{b_lo}:{n}"
+        b, cache_dir, "residual", diff, b_lo / sr, sr, f"{a.sha256[:12]}:{a_lo}:{b_lo}:{n}", wire=wire
     )
     return tr, gain_db
 
 
 def diagnostic_band_isolate(
-    inp: Input, span: tuple[float, float], f_lo: float, f_hi: float, cache_dir: str | Path
+    inp: Input,
+    span: tuple[float, float],
+    f_lo: float,
+    f_hi: float,
+    cache_dir: str | Path,
+    *,
+    wire: bool = False,
 ) -> tuple[Transport, float]:
     """Zero-phase FFT bandpass-isolated excerpt over [f_lo, f_hi] Hz."""
     sr = inp.format.sample_rate
@@ -2254,12 +2486,19 @@ def diagnostic_band_isolate(
         mask[high_t] = 0.5 * (1.0 + np.cos(np.pi * (freqs[high_t] - f_hi) / bw))
     filtered = np.fft.irfft(np.fft.rfft(data, axis=0) * mask[:, None], n=data.shape[0], axis=0)
     normed, gain_db = _normalize_peak(filtered)
-    tr = _write_diagnostic(inp, cache_dir, "band", normed, lo / sr, sr, f"{lo}:{hi}:{f_lo:.1f}:{f_hi:.1f}")
+    tr = _write_diagnostic(
+        inp, cache_dir, "band", normed, lo / sr, sr, f"{lo}:{hi}:{f_lo:.1f}:{f_hi:.1f}", wire=wire
+    )
     return tr, gain_db
 
 
 def diagnostic_mid_side(
-    inp: Input, span: tuple[float, float], mode: str, cache_dir: str | Path
+    inp: Input,
+    span: tuple[float, float],
+    mode: str,
+    cache_dir: str | Path,
+    *,
+    wire: bool = False,
 ) -> tuple[Transport, float]:
     """Extract normalized Mid=(L+R)/2 or Side=(L-R)/2 mono excerpt for stereo-blind models."""
     if mode not in ("mid", "side"):
@@ -2277,7 +2516,7 @@ def diagnostic_mid_side(
     else:
         mono = ((data[:, 0] - data[:, 1]) * 0.5)[:, None]
     normed, gain_db = _normalize_peak(mono)
-    tr = _write_diagnostic(inp, cache_dir, f"ms-{mode}", normed, lo / sr, sr, f"{lo}:{hi}:{mode}")
+    tr = _write_diagnostic(inp, cache_dir, f"ms-{mode}", normed, lo / sr, sr, f"{lo}:{hi}:{mode}", wire=wire)
     return tr, gain_db
 
 
@@ -2316,7 +2555,12 @@ def _phase_vocoder_mono(
 
 
 def diagnostic_time_stretch(
-    inp: Input, span: tuple[float, float], rate: float, cache_dir: str | Path
+    inp: Input,
+    span: tuple[float, float],
+    rate: float,
+    cache_dir: str | Path,
+    *,
+    wire: bool = False,
 ) -> Transport:
     """Pitch-preserving time-stretched excerpt (rate=0.5 gives 2x slowdown at original pitch)."""
     if not (0.25 <= rate <= 2.0):
@@ -2331,11 +2575,16 @@ def diagnostic_time_stretch(
     min_len = min(c.size for c in cols)
     stretched = np.stack([c[:min_len] for c in cols], axis=1)
     normed, _ = _normalize_peak(stretched, target_peak=0.85)
-    return _write_diagnostic(inp, cache_dir, "slow", normed, lo / sr, sr, f"{lo}:{hi}:{rate:.3f}")
+    return _write_diagnostic(inp, cache_dir, "slow", normed, lo / sr, sr, f"{lo}:{hi}:{rate:.3f}", wire=wire)
 
 
 def diagnostic_mushra_anchor(
-    inp: Input, span: tuple[float, float], cache_dir: str | Path, *, cutoff_hz: float = 3500.0
+    inp: Input,
+    span: tuple[float, float],
+    cache_dir: str | Path,
+    *,
+    cutoff_hz: float = 3500.0,
+    wire: bool = False,
 ) -> Transport:
     """ITU-R BS.1534 MUSHRA 3.5 kHz lowpass hidden anchor derived from input span."""
     sr = inp.format.sample_rate
@@ -2347,7 +2596,188 @@ def diagnostic_mushra_anchor(
     freqs = np.fft.rfftfreq(data.shape[0], 1.0 / sr)
     filt = 1.0 / np.sqrt(1.0 + (freqs / max(cutoff_hz, 200.0)) ** 12)
     anchored = np.fft.irfft(np.fft.rfft(data, axis=0) * filt[:, None], n=data.shape[0], axis=0)
-    return _write_diagnostic(inp, cache_dir, "anchor35", anchored, lo / sr, sr, f"{lo}:{hi}:{cutoff_hz:.0f}")
+    return _write_diagnostic(
+        inp, cache_dir, "anchor35", anchored, lo / sr, sr, f"{lo}:{hi}:{cutoff_hz:.0f}", wire=wire
+    )
+
+
+def diagnostic_register_bands(
+    inp: Input,
+    span: tuple[float, float],
+    cache_dir: str | Path,
+    *,
+    wire: bool = True,
+) -> dict[str, Transport]:
+    """Build orthogonal register-isolated working-memory clips: REG_LOW, REG_MID, REG_HIGH."""
+    sr = inp.format.sample_rate
+    lo = max(0, round(span[0] * sr))
+    hi = min(inp.format.frames, round(span[1] * sr))
+    if hi <= lo:
+        raise AudioError("diagnostic_register_bands span empty")
+    data = _read_frames(Path(inp.path), lo, hi - lo)
+    mono = data.mean(axis=1)
+    freqs = np.fft.rfftfreq(mono.size, 1.0 / sr)
+    spec = np.fft.rfft(mono)
+    out: dict[str, Transport] = {}
+    for label, f_lo, f_hi in (
+        ("REG_LOW", 50.0, 260.0),
+        ("REG_MID", 260.0, 700.0),
+        ("REG_HIGH", 700.0, 3500.0),
+    ):
+        hi_c = min(f_hi, sr / 2.0 - 1.0)
+        if f_lo >= hi_c:
+            continue
+        mask = (1.0 / np.sqrt(1.0 + (f_lo / np.maximum(freqs, 1e-6)) ** 8)) * (
+            1.0 / np.sqrt(1.0 + (freqs / hi_c) ** 8)
+        )
+        filtered = np.fft.irfft(spec * mask, n=mono.size)
+        normed, _ = _normalize_peak(filtered)
+        out[label] = _write_diagnostic(
+            inp,
+            cache_dir,
+            label.lower(),
+            normed,
+            lo / sr,
+            sr,
+            f"{lo}:{hi}:{f_lo:.0f}:{hi_c:.0f}",
+            wire=wire,
+        )
+    return out
+
+
+def diagnostic_mushra_anchor_set(
+    inp: Input,
+    span: tuple[float, float],
+    cache_dir: str | Path,
+    *,
+    wire: bool = True,
+) -> dict[str, Transport]:
+    """Build a 5-anchor blind set (ref, lp_3500, lp_1200, lp_700, hp_1800) for statistical MUSHRA."""
+    sr = inp.format.sample_rate
+    lo = max(0, round(span[0] * sr))
+    hi = min(inp.format.frames, round(span[1] * sr))
+    if hi <= lo:
+        raise AudioError("diagnostic_mushra_anchor_set span empty")
+    data = _read_frames(Path(inp.path), lo, hi - lo)
+    mono = data.mean(axis=1)
+    freqs = np.fft.rfftfreq(mono.size, 1.0 / sr)
+    spec = np.fft.rfft(mono)
+    variants: tuple[tuple[str, npt.NDArray[Any]], ...] = (
+        ("ref", mono),
+        ("lp_3500", np.fft.irfft(spec / np.sqrt(1.0 + (freqs / 3500.0) ** 12), n=mono.size)),
+        ("lp_1200", np.fft.irfft(spec / np.sqrt(1.0 + (freqs / 1200.0) ** 12), n=mono.size)),
+        ("lp_700", np.fft.irfft(spec / np.sqrt(1.0 + (freqs / 700.0) ** 12), n=mono.size)),
+        (
+            "hp_1800",
+            np.fft.irfft(spec / np.sqrt(1.0 + (1800.0 / np.maximum(freqs, 1e-6)) ** 12), n=mono.size),
+        ),
+    )
+    return {
+        name: _write_diagnostic(
+            inp,
+            cache_dir,
+            f"mushra-{name}",
+            arr,
+            lo / sr,
+            sr,
+            f"{lo}:{hi}:{name}",
+            wire=wire,
+        )
+        for name, arr in variants
+    }
+
+
+def select_roi_spans(
+    inp: Input,
+    *,
+    max_spans: int = 3,
+    window_s: float = 15.0,
+) -> tuple[tuple[float, float], ...]:
+    """Select up to `max_spans` active high-information time windows stratified across the piece."""
+    dur = inp.format.duration_s
+    if dur <= 0.0 or max_spans <= 0 or window_s <= 0.0:
+        return ()
+    if dur <= window_s * 1.25:
+        return ((0.0, dur),)
+    sr = inp.format.sample_rate
+    factor = max(1, round(sr / 1000))
+    dec = _mono_decimated(Path(inp.path), inp.format.frames, factor)
+    eff_sr = max(1.0, sr / factor)
+    hop = max(1, round(eff_sr))
+    n_sec = dec.size // hop
+    if n_sec <= 1:
+        return ((0.0, min(dur, window_s)),)
+    rms = np.sqrt(np.mean(dec[: n_sec * hop].reshape(n_sec, hop) ** 2, axis=1) + 1e-12)
+    flux = np.abs(np.diff(rms, prepend=rms[0]))
+    max_rms = float(np.max(rms))
+    has_signal = max_rms > 1e-4
+    active_thresh = max(1e-4, 0.05 * max_rms) if has_signal else 0.0
+    win_sec = max(1, math.ceil(window_s))
+    score = 0.8 * rms / (max_rms + 1e-12) + 0.2 * flux / (float(np.max(flux)) + 1e-12)
+
+    def _span_at(start_s: float) -> tuple[float, float]:
+        s0 = max(0.0, min(start_s, max(0.0, dur - window_s)))
+        return s0, min(dur, s0 + window_s)
+
+    def _window_active(start_i: int) -> bool:
+        if not has_signal:
+            return True
+        seg = rms[start_i : min(n_sec, start_i + win_sec)]
+        return seg.size > 0 and float(seg.mean()) >= active_thresh
+
+    def _window_score(start_i: int) -> float:
+        seg = score[start_i : min(n_sec, start_i + win_sec)]
+        return float(seg.mean()) if seg.size > 0 else 0.0
+
+    # Stratify evenly across the full duration; skip silent strata and backfill from active regions
+    if max_spans >= 2 and n_sec >= win_sec * max_spans:
+        spans: list[tuple[float, float]] = []
+        for k in range(max_spans):
+            z_lo = (n_sec * k) // max_spans
+            z_hi = (n_sec * (k + 1)) // max_spans
+            hi_bound = max(z_lo, min(n_sec - win_sec, z_hi - win_sec))
+            best_st = max(range(z_lo, hi_bound + 1), key=_window_score)
+            if not _window_active(best_st):
+                continue
+            s0, s1 = _span_at(float(best_st))
+            if all(min(s1, e) - max(s0, b) <= 0.0 for b, e in spans):
+                spans.append((s0, s1))
+        if len(spans) < max_spans:
+            cand_all = sorted(range(0, max(1, n_sec - win_sec + 1)), key=lambda i: -_window_score(i))
+            for st in cand_all:
+                if len(spans) >= max_spans:
+                    break
+                if not _window_active(st):
+                    continue
+                s0, s1 = _span_at(float(st))
+                if all(min(s1, e) - max(s0, b) <= 0.0 for b, e in spans):
+                    spans.append((s0, s1))
+        if spans:
+            spans.sort(key=lambda sp: sp[0])
+            return tuple(spans)
+
+    # Single-span or tight-duration selection: highest-scoring full window, then non-overlapping active spans
+    max_st = max(0, n_sec - win_sec)
+    cand_starts = sorted(range(0, max_st + 1), key=lambda i: -_window_score(i))
+    best_first = cand_starts[0] if cand_starts else 0
+    spans = [_span_at(float(best_first))]
+    if max_spans <= 1:
+        return tuple(spans)
+    tail_start = max(0.0, dur - window_s)
+    cand_floats: list[float] = [float(st) for st in cand_starts]
+    if tail_start not in cand_floats:
+        cand_floats.append(tail_start)
+    for st_f in cand_floats:
+        if len(spans) >= max_spans:
+            break
+        st_i = min(n_sec - 1, max(0, int(st_f)))
+        if not _window_active(st_i):
+            continue
+        s0, s1 = _span_at(st_f)
+        if all(min(s1, e) - max(s0, b) <= window_s * 0.25 for b, e in spans):
+            spans.append((s0, s1))
+    spans.sort(key=lambda sp: sp[0])
+    return tuple(spans)
 
 
 def monitor_protect_stl(

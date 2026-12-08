@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
@@ -50,7 +51,40 @@ LIM_GOAL_BLIND = "GOAL_BLIND_LISTENING"
 LIM_DETERMINISTIC = "DETERMINISTIC_PRE_SCREEN_NO_MODEL_CALL"
 LIM_ORDER_INTERCEPTED = "ORDER_INCONSISTENT_INTERCEPTED"
 LIM_MUSHRA_FAILED = "MUSHRA_CALIBRATION_FAILED"
+LIM_DECISION_PRE = "DECISION_PRE_ACTIVE_PERCEPTION"
+LIM_DECISION_POST = "DECISION_POST_ATOMIC_CHECK"
+LIM_CONFORMAL_SELECTIVE = "CONFORMAL_SELECTIVE_PREDICTION"
+LIM_WIRE_TRANSPORT = "WIRE_MONO_COMPRESSED_TRANSPORT"
 PROBE_MODES = ("auto", "always", "never")
+
+_CONFORMAL_ASK_CONF = 0.60
+_CONFORMAL_ASK_MARGIN = 0.35
+_CONFORMAL_REVIEW_FLAG_CONF = 0.60
+_CONFORMAL_REVIEW_FLAG_MARGIN = 0.15
+_ATOMIC_SUPPORT_PROB = 0.35
+_ATOMIC_SYMMETRY_TOL = 0.25
+_ATOMIC_CONTEXT_MARGIN = 0.20
+_OPTION_RE = re.compile(r"\b([A-D])\.\s+")
+_TIMESTAMP_HINT_RE = re.compile(r"\b\d+:\d{2}\b")
+_FORM_TIMELINE_RE = re.compile(
+    r"\b(return|theme|entries|opening|ending|how many times|fugue|form|fullest|when does|at what time)\b",
+    re.IGNORECASE,
+)
+_STRUCTURAL_CHOICE_RE = re.compile(
+    r"\b(texture|counterpoint|imitative|fugue|canon|form|how many|count|voices|entries|return|theme)\b",
+    re.IGNORECASE,
+)
+_BAND_HINT_WORDS = (
+    "highest",
+    "lowest",
+    "instrument",
+    "voice",
+    "line",
+    "articulation",
+    "detached",
+    "short",
+    "staccato",
+)
 
 
 class UsageError(Exception):
@@ -60,7 +94,7 @@ class UsageError(Exception):
 @dataclass(frozen=True)
 class Options:
     model: str = "gemini-4-hydrogen"
-    thinking: str = "high"
+    thinking: str = "low"
     cache_dir: Path | str = "~/.cache/agent-listening"
     dry_run: bool = False
     executable: str = "gemini-api"
@@ -131,8 +165,12 @@ def _limitations(
     extra: Sequence[str],
 ) -> tuple[str, ...]:
     out: list[str] = []
-    if any(t.channels > 1 for t in transports):
+    if any(t.channels > 1 for t in transports) or (
+        bool(transports) and any(i.format.channels > 1 for i in inputs)
+    ):
         out.append(LIM_MONO)
+    if any(Path(t.path).suffix.lower() in (".mp3", ".ogg", ".opus") for t in transports):
+        out.append(LIM_WIRE_TRANSPORT)
     for inp in inputs:
         if not inp.format.subtype.startswith("PCM"):
             out.append(f"TRANSPORT_QUANTIZED_TO_PCM24: {inp.label}")
@@ -151,6 +189,7 @@ def _producer(
     prompt: str,
     schema: Mapping[str, object],
     extra_instructions: Sequence[tuple[str, str, Mapping[str, object]]] = (),
+    decision_replies: Sequence[gemini.DecisionReply] = (),
 ) -> Producer:
     instructions = system + "\n" + prompt + "\n" + json.dumps(schema, sort_keys=True, ensure_ascii=False)
     for extra_system, extra_prompt, extra_schema in extra_instructions:
@@ -163,19 +202,21 @@ def _producer(
             + json.dumps(extra_schema, sort_keys=True, ensure_ascii=False)
         )
     usage = {
-        key: sum(r.usage.get(key, 0) for r in replies)
+        key: sum(r.usage.get(key, 0) for r in replies) + sum(d.usage.get(key, 0) for d in decision_replies)
         for key in ("input_tokens", "audio_tokens", "output_tokens", "thought_tokens")
     }
+    cli_ver = replies[0].cli_version if replies else ("decisions-v1beta" if decision_replies else "unknown")
+    model_name = opts.model if replies else (decision_replies[0].model if decision_replies else opts.model)
     return Producer(
         provider="gemini-api",
-        cli_version=replies[0].cli_version if replies else "unknown",
-        model=opts.model,
+        cli_version=cli_ver,
+        model=model_name,
         thinking=opts.thinking,
         instructions_sha256=hashlib.sha256(instructions.encode()).hexdigest(),
         interaction_ids=tuple(r.interaction_id for r in replies if r.interaction_id is not None),
         usage=usage,
-        latency_s=sum(r.latency_s for r in replies),
-        attempts=sum(r.attempts for r in replies),
+        latency_s=sum(r.latency_s for r in replies) + sum(d.latency_s for d in decision_replies),
+        attempts=sum(r.attempts for r in replies) + sum(d.attempts for d in decision_replies),
     )
 
 
@@ -258,7 +299,9 @@ def _identify_inputs(specs: Sequence[tuple[str, str, str]]) -> tuple[Input, ...]
 def _transports(
     inputs: Sequence[Input], opts: Options, focuses: Mapping[str, tuple[float, float]]
 ) -> tuple[evidence.Transport, ...]:
-    return tuple(audio.transport(inp, opts.cache_dir, focuses.get(inp.label)) for inp in inputs)
+    if opts.dry_run:
+        return tuple(audio.transport(inp, opts.cache_dir, focuses.get(inp.label)) for inp in inputs)
+    return tuple(audio.wire_transport(inp, opts.cache_dir, focuses.get(inp.label)) for inp in inputs)
 
 
 def _listen_or_dry(
@@ -454,6 +497,22 @@ def _profile_claims(
             f"roughness={rough:.3f}, 3.5-25 Hz beating mod={beat:.3f}).",
         )
 
+    # 6. Band envelope modulation depth (unmasked articulated voices vs steady/masked bands)
+    b_mod = res.get("band_modulation_db")
+    b_clr = res.get("band_voice_clarity")
+    if isinstance(b_mod, Mapping) and isinstance(b_clr, Mapping) and b_mod:
+        parts_b = [
+            f"{k}={b_mod[k]} dB ({b_clr.get(k, 'n/a')})"
+            for k in ("sub_bass", "low", "mid", "high")
+            if k in b_mod
+        ]
+        if parts_b:
+            add(
+                "texture",
+                "work",
+                f"Measured band envelope modulation depth (p90/p10): {', '.join(parts_b)}.",
+            )
+
     return tuple(out)
 
 
@@ -632,6 +691,846 @@ def _compact_profile(profile: Measurement, offset_s: float) -> Mapping[str, obje
     return raw if isinstance(raw, Mapping) else None
 
 
+def _parse_lettered_options(question: str) -> tuple[str, dict[str, str]] | None:
+    """Parse 'stem ... A. optA B. optB ...' into (stem, {letter: text})."""
+    matches = list(_OPTION_RE.finditer(question))
+    if len(matches) < 2:
+        return None
+    stem = question[: matches[0].start()].strip()
+    if not stem:
+        return None
+    opts: dict[str, str] = {}
+    for idx, m in enumerate(matches):
+        end = matches[idx + 1].start() if idx + 1 < len(matches) else len(question)
+        text = question[m.end() : end].strip()
+        if text:
+            opts[m.group(1)] = text
+    return (stem, opts) if len(opts) >= 2 else None
+
+
+def _answer_prob(ans: Mapping[str, object] | None, default: float = 0.5) -> float:
+    if not isinstance(ans, Mapping):
+        return default
+    val = ans.get("noul")
+    if isinstance(val, (int, float)):
+        return float(val)
+    return default
+
+
+def _band_modulation_claim(
+    profile: Measurement,
+    input_label: str,
+    duration_s: float,
+    *,
+    start_s: float = 0.0,
+    end_s: float | None = None,
+    scale: str = "work",
+) -> evidence.Claim | None:
+    """Derive a neutral deterministic band-envelope modulation claim from acoustic_profile."""
+    res = profile.result
+    if not res.get("available"):
+        return None
+    b_mod = res.get("band_modulation_db")
+    b_clr = res.get("band_voice_clarity")
+    if not isinstance(b_mod, Mapping) or not isinstance(b_clr, Mapping) or not b_mod:
+        return None
+    band_labels = (
+        ("sub_bass", "sub_bass (40-90 Hz)"),
+        ("low", "low (90-200 Hz)"),
+        ("mid", "mid (200-650 Hz)"),
+        ("high", "high (650-3000 Hz)"),
+    )
+    parts = [f"{lbl}={b_mod[k]} dB ({b_clr.get(k, 'n/a')})" for k, lbl in band_labels if k in b_mod]
+    if not parts:
+        return None
+    lo = max(0.0, start_s)
+    hi = max(lo, min(duration_s, duration_s if end_s is None else end_s))
+    return evidence.make_claim(
+        id="m_mod",
+        origin="measurement",
+        text=(
+            f"Measured per-band envelope modulation depth (p90/p10): {', '.join(parts)}. "
+            "Articulated bands (>=5.5 dB) exhibit distinct note-level pulsing or movement within "
+            "their own frequency band even at lower RMS than louder adjacent bands; steady bands "
+            "(<=3.0 dB) are dominated by continuous unmodulated energy within that band."
+        ),
+        aspect="texture",
+        scale=scale,
+        loci=(evidence.Locus(input=input_label, start=lo, end=hi),),
+        relation=None,
+        basis="audio",
+        confidence="high",
+        checks=(
+            evidence.Check(
+                name=evidence.LOCUS_CHECK,
+                result="pass",
+                detail="deterministic band envelope modulation measurement over input",
+                measurement=profile.id,
+            ),
+        ),
+    )
+
+
+def _tier1_pre_working_memory(
+    inp: Input,
+    wire_tr: evidence.Transport,
+    profile: Measurement | None,
+    options: Options,
+    *,
+    focus: tuple[float, float] | None = None,
+) -> tuple[dict[str, object] | None, list[gemini.DecisionReply]]:
+    """Tier 1-Pre active perception: fast RoI diagnostic working memory (0 output tokens)."""
+    if options.dry_run or not gemini.decisions_available(options.executable):
+        return None, []
+    probe_tr = wire_tr
+    roi_spans: tuple[tuple[float, float], ...] = ()
+    if focus is None and inp.format.duration_s > 25.0:
+        max_sp = 2 if inp.format.duration_s > 60.0 else 1
+        roi_spans = audio.select_roi_spans(inp, max_spans=max_sp, window_s=20.0)
+        if roi_spans:
+            probe_tr = audio.wire_transport(inp, options.cache_dir, roi_spans[0])
+    dsp_hint: dict[str, object] = {}
+    if profile is not None and profile.result.get("available"):
+        for k in (
+            "band_modulation_db",
+            "band_voice_clarity",
+            "coarse_register_entries_s",
+            "high_vs_lower_db",
+        ):
+            if k in profile.result:
+                dsp_hint[k] = profile.result[k]
+    blocks: list[Mapping[str, object]] = [
+        {"type": "audio_path", "path": probe_tr.path},
+        {
+            "type": "text",
+            "text": (
+                f"\nClip A ({probe_tr.duration_s:.1f}s, offset {probe_tr.offset_s:.1f}s). "
+                f"DSP summary: {json.dumps(dsp_hint, ensure_ascii=False, sort_keys=True)}"
+            ),
+        },
+    ]
+    questions: dict[str, Mapping[str, object]] = {
+        "polyphonic_multi_voice": {
+            "type": "noul",
+            "instructions": "Are multiple independent musical voices or lines sounding concurrently?",
+        },
+        "steady_pulse": {
+            "type": "noul",
+            "instructions": "Does the music have a steady, regular rhythmic pulse?",
+        },
+        "non_12tet_or_detuned": {
+            "type": "noul",
+            "instructions": (
+                "Does the tuning depart noticeably from standard 12-tone equal temperament "
+                "or sound out of tune?"
+            ),
+        },
+        "all_voices_distinct": {
+            "type": "noul",
+            "instructions": "Are all audible musical lines clearly separated and individually followable?",
+        },
+    }
+    d_reply = gemini.decide_optional(
+        executable=options.executable, input_blocks=blocks, questions=questions, timeout_s=20.0
+    )
+    if d_reply is None:
+        return None, []
+    wm: dict[str, object] = {
+        "calibrated_predicates": {k: round(_answer_prob(d_reply.answers.get(k)), 3) for k in questions},
+    }
+    if roi_spans:
+        wm["roi_spans_s"] = [[round(s, 2), round(e, 2)] for s, e in roi_spans]
+    return wm, [d_reply]
+
+
+def _tier1_pre_choice(
+    inp: Input,
+    wire_tr: evidence.Transport,
+    question: str,
+    profile: Measurement | None,
+    options: Options,
+    *,
+    focus: tuple[float, float] | None = None,
+    include_bands: bool = False,
+    include_slow: bool = False,
+) -> tuple[
+    str | None,
+    tuple[evidence.Claim, ...],
+    dict[str, object] | None,
+    list[gemini.DecisionReply],
+    list[evidence.Transport],
+]:
+    """Tier 1-Pre conformal selective prediction for closed-choice ask/investigate."""
+    parsed = _parse_lettered_options(question)
+    if parsed is None or options.dry_run or not gemini.decisions_available(options.executable):
+        return None, (), None, [], []
+    stem, opt_map = parsed
+    # Structural/relational/counting and whole-work timeline questions always require Tier 2 reasoning
+    if (
+        _STRUCTURAL_CHOICE_RE.search(question)
+        or _TIMESTAMP_HINT_RE.search(stem)
+        or _FORM_TIMELINE_RE.search(stem)
+    ):
+        return None, (), None, [], []
+    primary_trs: list[evidence.Transport] = [wire_tr]
+    extra_trs: list[evidence.Transport] = []
+    # Cap long (>60s) perceptual clips to 2 active RoI excerpts (<=40s total) for low latency and token cost
+    if focus is None and inp.format.duration_s > 60.0:
+        spans = audio.select_roi_spans(inp, max_spans=2, window_s=20.0)
+        if spans:
+            primary_trs = [audio.wire_transport(inp, options.cache_dir, sp) for sp in spans]
+    blocks: list[Mapping[str, object]] = []
+    for idx_t, ptr in enumerate(primary_trs):
+        lbl_t = "Clip A" if idx_t == 0 else f"Clip A (active excerpt {idx_t + 1}, {ptr.offset_s:.1f}s)"
+        blocks.append({"type": "text", "text": f"{lbl_t} ({ptr.duration_s:.1f}s):"})
+        blocks.append({"type": "audio_path", "path": ptr.path})
+    span = focus if focus is not None else (0.0, min(inp.format.duration_s, 15.0))
+    if include_bands and (span[1] - span[0]) <= 20.0:
+        try:
+            bands = audio.diagnostic_register_bands(inp, span, options.cache_dir, wire=True)
+            for lbl, btr in bands.items():
+                blocks.append({"type": "text", "text": f"\nIsolated {lbl}:"})
+                blocks.append({"type": "audio_path", "path": btr.path})
+                extra_trs.append(btr)
+        except audio.AudioError:
+            pass
+    if include_slow and 0.5 <= (span[1] - span[0]) <= 12.0:
+        try:
+            span_len = span[1] - span[0]
+            if span_len <= 10.0:
+                slow_span = span
+            else:
+                mid = 0.5 * (span[0] + span[1])
+                slow_span = (max(span[0], mid - 5.0), min(span[1], mid + 5.0))
+            tr_slow = audio.diagnostic_time_stretch(inp, slow_span, 0.5, options.cache_dir, wire=True)
+            blocks.append({"type": "text", "text": "\nClip SLOW (0.5x pitch-preserving slowed playback):"})
+            blocks.append({"type": "audio_path", "path": tr_slow.path})
+            extra_trs.append(tr_slow)
+        except audio.AudioError:
+            pass
+    questions: dict[str, Mapping[str, object]] = {
+        "choice_q": {
+            "type": "choice",
+            "instructions": stem,
+            "criteria": opt_map,
+        },
+    }
+    used_trs = [*primary_trs, *extra_trs]
+    d_reply = gemini.decide_optional(
+        executable=options.executable, input_blocks=blocks, questions=questions, timeout_s=25.0
+    )
+    if d_reply is None:
+        return None, (), None, [], used_trs
+    ans = d_reply.answers.get("choice_q")
+    raw_probs = ans.get("probabilities") if isinstance(ans, Mapping) else None
+    if not isinstance(raw_probs, Mapping):
+        return None, (), None, [d_reply], used_trs
+    probs = {str(k): float(v) for k, v in raw_probs.items() if isinstance(v, (int, float))}
+    k_opts = max(2, len(opt_map))
+    eff_min_conf = 0.75 if k_opts == 2 else max(_CONFORMAL_ASK_CONF, (1.0 / k_opts) + 0.35)
+    eff_min_margin = 0.50 if k_opts == 2 else _CONFORMAL_ASK_MARGIN
+    selected, top_p, margin, accepted = evidence.conformal_select(
+        probs,
+        min_confidence=eff_min_conf,
+        min_margin=eff_min_margin,
+        default="unclear",
+    )
+    wm: dict[str, object] = {
+        "choice_probabilities": {k: round(v, 3) for k, v in sorted(probs.items())},
+        "conformal_accepted": accepted,
+        "top_confidence": top_p,
+        "margin": margin,
+    }
+    if not accepted or selected not in opt_map:
+        return None, (), wm, [d_reply], used_trs
+    ans_text = f"{selected}. {opt_map[selected]}"
+    first_tr = primary_trs[0]
+    last_tr = primary_trs[-1]
+    loc = evidence.Locus(
+        input=inp.label,
+        start=first_tr.offset_s,
+        end=min(inp.format.duration_s, last_tr.offset_s + last_tr.duration_s),
+    )
+    chk = evidence.Check(
+        name=evidence.CONFORMAL_CHECK,
+        result="pass",
+        detail=f"decision-1 calibrated choice={selected} (p={top_p:.3f}, margin={margin:.3f})",
+    )
+    claim = evidence.make_claim(
+        id="d0",
+        origin="model",
+        text=f"Calibrated audio decision selects {ans_text} (p={top_p:.2f}, margin={margin:.2f}).",
+        aspect="other",
+        scale="phrase" if focus is not None else "work",
+        loci=(loc,),
+        relation=None,
+        basis="audio",
+        confidence="high" if top_p >= 0.78 else "medium",
+        checks=(evidence.Check(evidence.LOCUS_CHECK, "pass", "within clip bounds"), chk),
+    )
+    return ans_text, (claim,), wm, [d_reply], used_trs
+
+
+def _localized_claim_spans(
+    inp: Input,
+    claims: Sequence[evidence.Claim],
+    *,
+    max_spans: int,
+    window_s: float,
+) -> tuple[tuple[float, float], ...]:
+    """Extract compact localized claim-locus spans for `inp`, or () if none exist."""
+    dur = inp.format.duration_s
+    if dur <= window_s * 1.2:
+        return ((0.0, dur),)
+    raw: list[tuple[float, float]] = []
+    for c in claims:
+        for loc in c.loci:
+            if loc.input != inp.label:
+                continue
+            span_len = loc.end - loc.start
+            if span_len <= 0.0 or span_len >= 0.5 * dur:
+                continue
+            lo = max(0.0, loc.start - 1.0)
+            hi = min(dur, loc.end + 1.0)
+            if hi - lo > window_s:
+                mid = 0.5 * (lo + hi)
+                lo = max(0.0, mid - 0.5 * window_s)
+                hi = min(dur, lo + window_s)
+            if hi > lo:
+                raw.append((lo, hi))
+    if not raw:
+        return ()
+    raw.sort()
+    merged: list[tuple[float, float]] = [raw[0]]
+    for s0, s1 in raw[1:]:
+        p0, p1 = merged[-1]
+        if s0 <= p1 + 1.0 and (max(p1, s1) - p0) <= window_s:
+            merged[-1] = (p0, max(p1, s1))
+        else:
+            merged.append((s0, s1))
+    return tuple(merged[:max_spans])
+
+
+def _claim_focus_spans(
+    inp: Input,
+    claims: Sequence[evidence.Claim],
+    *,
+    max_spans: int,
+    window_s: float,
+) -> tuple[tuple[float, float], ...]:
+    """Select compact claim-locus spans (falling back to RoI spans) for bounded atomic verification."""
+    local = _localized_claim_spans(inp, claims, max_spans=max_spans, window_s=window_s)
+    if local:
+        return local
+    return audio.select_roi_spans(inp, max_spans=max_spans, window_s=window_s)
+
+
+def _clamp_spans(spans: Sequence[tuple[float, float]], duration_s: float) -> tuple[tuple[float, float], ...]:
+    out: list[tuple[float, float]] = []
+    for s0, s1 in spans:
+        lo = max(0.0, min(s0, duration_s))
+        hi = max(lo, min(s1, duration_s))
+        if hi > lo:
+            out.append((lo, hi))
+    return tuple(out)
+
+
+def _is_diagnostic_transport(tr: evidence.Transport) -> str | None:
+    parts = Path(tr.path).stem.split("-")
+    if len(parts) >= 3 and parts[1] not in ("wire", "full", "excerpt"):
+        return parts[1]
+    return None
+
+
+def _bounded_atomic_transports(
+    trs: Sequence[evidence.Transport],
+    claims: Sequence[evidence.Claim],
+    inputs_by_label: Mapping[str, Input],
+    options: Options,
+) -> list[evidence.Transport]:
+    """Keep Tier 1-Post audio bounded (<=35-40s total) via aligned claim-locus/RoI excerpts."""
+    primaries: list[evidence.Transport] = []
+    diags: list[tuple[str, evidence.Transport]] = []
+    for t in trs:
+        dtag = _is_diagnostic_transport(t)
+        if dtag is None:
+            primaries.append(t)
+        else:
+            diags.append((dtag, t))
+    if not primaries:
+        return list(trs[:2])
+
+    distinct_inputs = len({t.input for t in primaries})
+    max_per_input = 15.0 if distinct_inputs >= 2 else 30.0
+    max_spans = 1 if distinct_inputs >= 2 else 2
+    max_total = 40.0 if distinct_inputs >= 2 else 35.0
+    win_s = 15.0
+
+    # Group primaries by input label in presentation order
+    by_label: dict[str, list[evidence.Transport]] = {}
+    label_order: list[str] = []
+    for t in primaries:
+        if t.input not in by_label:
+            label_order.append(t.input)
+            by_label[t.input] = []
+        by_label[t.input].append(t)
+
+    # Precompute aligned spans for long paired inputs in canonical label order (order-invariant under A<->B)
+    canon_labels = sorted(by_label)
+    local_by_label: dict[str, tuple[tuple[float, float], ...]] = {}
+    for lbl in canon_labels:
+        inp_c = inputs_by_label.get(lbl)
+        if inp_c is not None and sum(t.duration_s for t in by_label[lbl]) > max_per_input:
+            local_by_label[lbl] = _localized_claim_spans(inp_c, claims, max_spans=max_spans, window_s=win_s)
+    shared_fallback: tuple[tuple[float, float], ...] = ()
+    if distinct_inputs >= 2 and local_by_label:
+        shared_fallback = next((lsp for lbl in canon_labels if (lsp := local_by_label.get(lbl))), ())
+        if not shared_fallback:
+            canon_inp = next((inputs_by_label[lbl] for lbl in canon_labels if lbl in inputs_by_label), None)
+            if canon_inp is not None:
+                shared_fallback = audio.select_roi_spans(canon_inp, max_spans=max_spans, window_s=win_s)
+
+    selected: list[evidence.Transport] = []
+    used_s = 0.0
+    for lbl in label_order:
+        grp = by_label[lbl]
+        grp_dur = sum(t.duration_s for t in grp)
+        inp = inputs_by_label.get(lbl)
+        if grp_dur <= max_per_input or inp is None:
+            for t in grp:
+                if used_s + t.duration_s <= max_total or not selected:
+                    selected.append(t)
+                    used_s += t.duration_s
+        else:
+            spans = local_by_label.get(lbl) or ()
+            if not spans and shared_fallback:
+                spans = _clamp_spans(shared_fallback, inp.format.duration_s)
+            if not spans:
+                spans = _claim_focus_spans(inp, claims, max_spans=max_spans, window_s=win_s)
+            for sp in spans:
+                rtr = audio.wire_transport(inp, options.cache_dir, sp)
+                selected.append(rtr)
+                used_s += rtr.duration_s
+
+    # Append at most 1 compact orthogonal diagnostic clip (residual, side, or slowed) within budget
+    for dtag, dtr in diags:
+        if dtag.startswith("reg_") or dtag.startswith("mushra"):
+            continue
+        if used_s + dtr.duration_s <= max_total:
+            selected.append(dtr)
+            used_s += dtr.duration_s
+            break
+    return selected
+
+
+def _tier1_post_atomic_check(
+    claims: Sequence[evidence.Claim],
+    wire_transports: Sequence[evidence.Transport],
+    ctx_views: Sequence[prompts.ContextView],
+    profile: Measurement | None,
+    options: Options,
+    *,
+    swapped_transports: Sequence[evidence.Transport] | None = None,
+    inputs: Sequence[Input] = (),
+) -> tuple[tuple[evidence.Claim, ...], list[gemini.DecisionReply], list[str]]:
+    """Tier 1-Post orthogonal atomic claim check, A<->B symmetry, and dual-channel context attribution."""
+    if options.dry_run or not gemini.decisions_available(options.executable):
+        return tuple(claims), [], []
+    model_claims = [c for c in claims if c.origin == "model" and c.status != "contradicted"][:16]
+    if not model_claims or not wire_transports:
+        return tuple(claims), [], []
+
+    inputs_by_label = {inp.label: inp for inp in inputs}
+    bounded_trs = _bounded_atomic_transports(wire_transports, model_claims, inputs_by_label, options)
+    bounded_swap = (
+        _bounded_atomic_transports(swapped_transports, model_claims, inputs_by_label, options)
+        if swapped_transports
+        else None
+    )
+
+    questions: dict[str, Mapping[str, object]] = {
+        f"q_{idx}": {
+            "type": "noul",
+            "instructions": (
+                f"Is the following perceptual claim directly supported by the supplied audio? "
+                f"Claim ({c.aspect}, {c.scale}): {c.text}"
+            ),
+        }
+        for idx, c in enumerate(model_claims)
+    }
+    dsp_note = ""
+    if profile is not None and profile.result.get("available"):
+        slim = {
+            k: profile.result[k]
+            for k in (
+                "band_modulation_db",
+                "band_voice_clarity",
+                "high_vs_lower_db",
+                "opening_attack_rise_ms",
+            )
+            if k in profile.result
+        }
+        if slim:
+            dsp_note = f"\nDSP metrics: {json.dumps(slim, ensure_ascii=False, sort_keys=True)}"
+
+    def _build_audio_blocks(trs: Sequence[evidence.Transport]) -> list[Mapping[str, object]]:
+        blks: list[Mapping[str, object]] = []
+        for t in trs:
+            dtag = _is_diagnostic_transport(t)
+            diag_hint = f" [{dtag}]" if dtag else ""
+            off_hint = f", offset {t.offset_s:.1f}s" if t.offset_s > 0.0 else ""
+            blks.append(
+                {"type": "text", "text": f"\nClip {t.input}{diag_hint} ({t.duration_s:.1f}s{off_hint}):"}
+            )
+            blks.append({"type": "audio_path", "path": t.path})
+        if dsp_note:
+            blks.append({"type": "text", "text": dsp_note})
+        return blks
+
+    jobs: list[tuple[str, list[Mapping[str, object]]]] = [("audio", _build_audio_blocks(bounded_trs))]
+    if bounded_swap:
+        jobs.append(("swap", _build_audio_blocks(bounded_swap)))
+    if ctx_views:
+        ctx_text = "\n\n".join(f"[{cv.label} ({cv.kind})]\n{cv.text[:8000]}" for cv in ctx_views)
+        jobs.append(
+            (
+                "text_only",
+                [
+                    {
+                        "type": "text",
+                        "text": (
+                            "Supplied text context ONLY (no audio is present). Judge whether the claim can "
+                            f"be inferred purely from this text:\n{ctx_text}"
+                        ),
+                    }
+                ],
+            )
+        )
+
+    def _run_job(item: tuple[str, list[Mapping[str, object]]]) -> tuple[str, gemini.DecisionReply | None]:
+        tag, blks = item
+        return tag, gemini.decide_optional(
+            executable=options.executable, input_blocks=blks, questions=questions, timeout_s=25.0
+        )
+
+    if len(jobs) == 1:
+        raw_res = [_run_job(jobs[0])]
+    else:
+        with ThreadPoolExecutor(max_workers=len(jobs)) as pool:
+            raw_res = list(pool.map(_run_job, jobs))
+
+    by_tag: dict[str, gemini.DecisionReply] = {tag: rep for tag, rep in raw_res if rep is not None}
+    if "audio" not in by_tag:
+        return tuple(claims), list(by_tag.values()), []
+
+    scores: dict[str, dict[str, float]] = {}
+    for idx, c in enumerate(model_claims):
+        qk = f"q_{idx}"
+        entry: dict[str, float] = {"p_audio": _answer_prob(by_tag["audio"].answers.get(qk), 0.5)}
+        if "swap" in by_tag and c.relation == "differs":
+            entry["p_swap"] = _answer_prob(by_tag["swap"].answers.get(qk), entry["p_audio"])
+        if "text_only" in by_tag:
+            entry["p_text_only"] = _answer_prob(by_tag["text_only"].answers.get(qk), 0.0)
+        scores[c.id] = entry
+
+    updated, notes = evidence.apply_atomic_checks(
+        claims,
+        scores,
+        support_threshold=_ATOMIC_SUPPORT_PROB,
+        symmetry_tol=_ATOMIC_SYMMETRY_TOL,
+        context_margin=_ATOMIC_CONTEXT_MARGIN,
+    )
+    lims = [LIM_DECISION_POST, *(f"MODEL_OUTPUT_ADJUSTED: {n}" for n in notes)]
+    return updated, list(by_tag.values()), lims
+
+
+def _tier1_multi_anchor_mushra(
+    ref_input: Input,
+    options: Options,
+) -> tuple[bool, float, str, list[gemini.DecisionReply], list[evidence.Transport]] | None:
+    """Zero-position-bias multi-anchor statistical MUSHRA (2 spans x 5 anchors, P_random=0.0025)."""
+    if options.dry_run or not gemini.decisions_available(options.executable):
+        return None
+    dur = ref_input.format.duration_s
+    if dur < 2.0:
+        return None
+    win = min(3.5, max(1.0, dur * 0.35))
+    roi = audio.select_roi_spans(ref_input, max_spans=2, window_s=win)
+    spans: list[tuple[float, float]] = list(roi)
+    if len(spans) < 2:
+        s0_a = min(max(0.0, dur * 0.1), max(0.0, dur - win))
+        s1_a = min(max(s0_a + win, dur * 0.55), max(0.0, dur - win))
+        spans = [(s0_a, min(dur, s0_a + win))]
+        if s1_a > s0_a + 0.5 and (s1_a + win) <= dur + 0.05:
+            spans.append((s1_a, min(dur, s1_a + win)))
+    anchor_sets: list[dict[str, evidence.Transport]] = []
+    all_trs: list[evidence.Transport] = []
+    for sp in spans:
+        try:
+            aset = audio.diagnostic_mushra_anchor_set(ref_input, sp, options.cache_dir, wire=True)
+            anchor_sets.append(aset)
+            all_trs.extend(aset.values())
+        except audio.AudioError:
+            return None
+
+    mushra_qs: dict[str, Mapping[str, object]] = {
+        "full_fidelity": {
+            "type": "score",
+            "instructions": (
+                "Compare Candidate X against Reference R. Rate how faithful Candidate X is to Reference R "
+                "in full frequency range, bass/mid warmth, and upper clarity."
+            ),
+            "criteria": [
+                "Severely degraded, thin, hollow, or heavily muffled compared to Reference R",
+                "Clearly degraded compared to Reference R",
+                "Moderately degraded compared to Reference R",
+                "Slightly degraded compared to Reference R",
+                "Indistinguishable from Reference R (full-band faithful match)",
+            ],
+        },
+        "is_muffled": {
+            "type": "noul",
+            "instructions": (
+                "Does Candidate X sound heavily muffled or low-pass filtered compared to Reference R?"
+            ),
+        },
+    }
+    tasks_m = [
+        (si, name, aset["ref"], tr)
+        for si, aset in enumerate(anchor_sets)
+        for name, tr in aset.items()
+        if "ref" in aset
+    ]
+
+    def _score_one(
+        item: tuple[int, str, evidence.Transport, evidence.Transport],
+    ) -> tuple[int, str, gemini.DecisionReply | None]:
+        si, name, ref_tr, tr = item
+        rep = gemini.decide_optional(
+            executable=options.executable,
+            input_blocks=[
+                {"type": "text", "text": "Reference R:"},
+                {"type": "audio_path", "path": ref_tr.path},
+                {"type": "text", "text": "\nCandidate X:"},
+                {"type": "audio_path", "path": tr.path},
+            ],
+            questions=mushra_qs,
+            timeout_s=20.0,
+        )
+        return si, name, rep
+
+    with ThreadPoolExecutor(max_workers=min(10, len(tasks_m))) as pool:
+        results_m = list(pool.map(_score_one, tasks_m))
+
+    replies_m: list[gemini.DecisionReply] = []
+    span_scores: list[dict[str, dict[str, float]]] = [{} for _ in anchor_sets]
+    for si, name, rep in results_m:
+        if rep is None:
+            return None
+        replies_m.append(rep)
+        fid_a = rep.answers.get("full_fidelity")
+        muf_a = rep.answers.get("is_muffled")
+        fid_raw = fid_a.get("score") if isinstance(fid_a, Mapping) else None
+        fid = float(fid_raw) if isinstance(fid_raw, (int, float)) else 0.0
+        muf = _answer_prob(muf_a, 0.5)
+        span_scores[si][name] = {"fidelity": fid, "muffled": muf}
+
+    passed, p_null, detail = evidence.evaluate_multi_anchor_mushra(span_scores)
+    return passed, p_null, detail, replies_m, all_trs
+
+
+def _tier1_review_pass2(
+    brief: Brief,
+    brief_view: prompts.BriefView,
+    assessable: Sequence[evidence.Claim],
+    options: Options,
+) -> tuple[tuple[Assessment, ...], str, list[gemini.DecisionReply]] | None:
+    """Tier 1 conformal Pass 2 assessment: single-pass 0-output-token goal/protection verdicts."""
+    if options.dry_run or not gemini.decisions_available(options.executable):
+        return None
+    listed = (
+        "\n".join(f"[{idx}] ({c.id}) {_format_claim_for_assessment(c)}" for idx, c in enumerate(assessable))
+        or "(no claims)"
+    )
+    targets: list[tuple[str, str]] = [(g.id, g.text) for g in brief.goals]
+    for item in brief_view.protect:
+        if isinstance(item, tuple):
+            targets.append(item)
+        else:
+            extra = f" [STL monitor: {item.stl_summary}]" if item.stl_summary else ""
+            targets.append((item.id, f"{item.text}{extra}"))
+    if not targets:
+        return None
+
+    criteria: dict[str, str] = {
+        "met": (
+            "Objective measurement claims and/or listening claims directly confirm "
+            "the goal or protection is satisfied."
+        ),
+        "partly": "Evidence shows the goal is only partially met or mildly compromised.",
+        "not-met": (
+            "Objective measurement claims or corroborated listening claims clearly show "
+            "the goal is violated or defective."
+        ),
+        "unclear": "No claim directly addresses this goal, or evidence is ambiguous/insufficient.",
+    }
+    questions: dict[str, Mapping[str, object]] = {
+        f"v_{idx}": {
+            "type": "choice",
+            "instructions": (
+                f"Assess target {tid}: {ttext}\n"
+                "Treat deterministic measurement claims (origin=measurement, STL robustness) "
+                "as primary evidence over vague impressions. Choose the single best verdict."
+            ),
+            "criteria": criteria,
+        }
+        for idx, (tid, ttext) in enumerate(targets)
+    }
+    d_reply = gemini.decide_optional(
+        executable=options.executable,
+        input_blocks=[
+            {
+                "type": "text",
+                "text": (
+                    f"Goal-blind claims and deterministic measurements about the audio render:\n{listed}\n"
+                ),
+            }
+        ],
+        questions=questions,
+        timeout_s=20.0,
+    )
+    if d_reply is None:
+        return None
+
+    det_ids = tuple(c.id for c in assessable if c.origin == "measurement")
+    all_ids = det_ids if det_ids else tuple(c.id for c in assessable[:4])
+    assessments: list[Assessment] = []
+    notes_sum: list[str] = []
+    for idx, (tid, _ttext) in enumerate(targets):
+        ans = d_reply.answers.get(f"v_{idx}")
+        raw_probs = ans.get("probabilities") if isinstance(ans, Mapping) else None
+        if not isinstance(raw_probs, Mapping):
+            return None
+        probs = {str(k): float(v) for k, v in raw_probs.items() if isinstance(v, (int, float))}
+        top_v = max(probs.items(), key=lambda kv: kv[1])[0] if probs else "unclear"
+        # Conformal risk control: require high calibrated confidence to raise not-met / partly alarms
+        if top_v in ("not-met", "partly"):
+            verdict, conf, margin, ok = evidence.conformal_select(
+                probs,
+                min_confidence=_CONFORMAL_REVIEW_FLAG_CONF,
+                min_margin=_CONFORMAL_REVIEW_FLAG_MARGIN,
+                default="unclear",
+            )
+            note = (
+                f"Calibrated conformal assessment: {verdict} (p={conf:.2f}, margin={margin:.2f}; "
+                f"raw_top={top_v}, gate={'accepted' if ok else 'abstained'})."
+            )
+        else:
+            verdict = top_v if top_v in evidence.VERDICTS else "unclear"
+            conf = probs.get(verdict, 0.0)
+            note = (
+                f"Calibrated assessment: {verdict} (p={conf:.2f}) grounded in goal-blind "
+                "measurements and claims."
+            )
+        assessments.append(Assessment(target=tid, verdict=verdict, claims=all_ids, note=note))
+        notes_sum.append(f"{tid}={verdict} ({conf:.2f})")
+    summary = f"Conformal goal-blind review assessments: {', '.join(notes_sum)}."
+    return tuple(assessments), summary, [d_reply]
+
+
+def _tier1_fuse_compare_diagnoses(
+    inputs: Sequence[Input],
+    diff: Measurement,
+    det_claims: Sequence[evidence.Claim],
+    options: Options,
+) -> tuple[tuple[evidence.Claim, ...], list[gemini.DecisionReply]]:
+    """Compound Tier 0 DSP + Tier 1 Decision-1 log-odds fusion for borderline compare regions."""
+    if options.dry_run or not gemini.decisions_available(options.executable):
+        return tuple(det_claims), []
+    diags = diff.result.get("diagnoses")
+    if not isinstance(diags, list) or not diags or not det_claims:
+        return tuple(det_claims), []
+    lag = float(diff.result.get("lag_s", 0.0))
+    updated = list(det_claims)
+    d_replies: list[gemini.DecisionReply] = []
+    for idx, (claim, diag) in enumerate(zip(det_claims, diags, strict=False)):
+        if not isinstance(diag, Mapping):
+            continue
+        raw_m = diag.get("metrics")
+        metrics: Mapping[str, Any] = raw_m if isinstance(raw_m, Mapping) else {}
+        rms_db = abs(float(metrics.get("rms_db") or 0.0))
+        onset_r = float(metrics.get("onset_res_ratio") or 0.0)
+        # Fuse DSP + Decision-1 on borderline balance-vs-attack or VoI diagnoses
+        borderline_bal = rms_db >= 2.0 and onset_r >= 1.8 and diag.get("change_kind") in ("attack", "balance")
+        if not (borderline_bal or bool(diag.get("voi"))):
+            continue
+        start, end = float(diag["start"]), float(diag["end"])
+        wa = (max(0.0, start), min(inputs[0].format.duration_s, max(start + 1.0, end)))
+        wb = (max(0.0, wa[0] + lag), min(inputs[1].format.duration_s, wa[1] + lag))
+        if wa[1] <= wa[0] or wb[1] <= wb[0]:
+            continue
+        tr_a = audio.wire_transport(inputs[0], options.cache_dir, wa)
+        tr_b = audio.wire_transport(inputs[1], options.cache_dir, wb)
+        qs: dict[str, Mapping[str, object]] = {
+            "is_balance": {
+                "type": "noul",
+                "instructions": (
+                    "Between Clip A and Clip B, is the primary change a sustained loudness or mix-balance "
+                    "level shift of a voice (rather than only a sharper/softer note attack envelope)?"
+                ),
+            }
+        }
+        # Symmetric A->B and B->A evaluation to eliminate order bias
+        blks_ab = [
+            {"type": "text", "text": "Clip A:"},
+            {"type": "audio_path", "path": tr_a.path},
+            {"type": "text", "text": "\nClip B:"},
+            {"type": "audio_path", "path": tr_b.path},
+        ]
+        blks_ba = [
+            {"type": "text", "text": "Clip A:"},
+            {"type": "audio_path", "path": tr_b.path},
+            {"type": "text", "text": "\nClip B:"},
+            {"type": "audio_path", "path": tr_a.path},
+        ]
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            f_ab = pool.submit(
+                gemini.decide_optional, executable=options.executable, input_blocks=blks_ab, questions=qs
+            )
+            f_ba = pool.submit(
+                gemini.decide_optional, executable=options.executable, input_blocks=blks_ba, questions=qs
+            )
+            r_ab, r_ba = f_ab.result(), f_ba.result()
+        probs_bal = []
+        for rep in (r_ab, r_ba):
+            if rep is not None:
+                d_replies.append(rep)
+                probs_bal.append(_answer_prob(rep.answers.get("is_balance"), 0.5))
+        if not probs_bal or not borderline_bal:
+            continue
+        p_d1 = sum(probs_bal) / len(probs_bal)
+        dsp_logit = (rms_db - 2.4) * 1.2 - max(0.0, onset_r - 2.8) * 0.4
+        p_fused = evidence.fuse_log_odds(dsp_logit, p_d1, weight=1.0)
+        if p_fused >= 0.55 and claim.aspect != "dynamics":
+            chk = evidence.Check(
+                name=evidence.ATOMIC_CHECK,
+                result="pass",
+                detail=(
+                    f"DSP+Decision-1 log-odds fusion balance p={p_fused:.2f} "
+                    f"(d1={p_d1:.2f}, rms={rms_db:.1f} dB)"
+                ),
+            )
+            chks = (*claim.checks, chk)
+            updated[idx] = replace(
+                claim,
+                aspect="dynamics",
+                text=f"Voice level / mix balance shift ({start:.2f}-{end:.2f} s, fused p={p_fused:.2f}).",
+                checks=chks,
+                status=evidence.derive_status(claim.loci, chks),
+            )
+    return tuple(updated), d_replies
+
+
 def hear(
     audio_path: str,
     *,
@@ -646,16 +1545,22 @@ def hear(
     clips = {inp.label: _clip_info(inp, tr) for inp, tr in zip(inputs, transports, strict=True)}
     profile = audio.acoustic_profile(inputs[0], focus)
     prompt_m = _compact_profile(profile, transports[0].offset_s)
+    wm, pre_replies = _tier1_pre_working_memory(inputs[0], transports[0], profile, options, focus=focus)
+    prompt_bundle: dict[str, object] = {}
+    if prompt_m:
+        prompt_bundle["acoustic_profile"] = prompt_m
+    if wm:
+        prompt_bundle["decision_working_memory"] = wm
     built = prompts.build(
         "hear",
         [_clip_view(inp, tr) for inp, tr in zip(inputs, transports, strict=True)],
         contexts=ctx_views,
-        measurements={"acoustic_profile": prompt_m} if prompt_m else None,
+        measurements=prompt_bundle or None,
     )
     request = Request(
         question=None, focus=Focus(*focus) if focus else None, measures=(), counterbalance=False
     )
-    return _run_single(
+    ev, code = _run_single(
         task="hear",
         inputs=inputs,
         contexts=ctx_files,
@@ -667,7 +1572,25 @@ def hear(
         built=built,
         options=options,
         post=None,
+        base_limitations=(LIM_DECISION_PRE,) if pre_replies else (),
+        pre_decision_replies=pre_replies,
+        ctx_views=ctx_views,
+        profile=profile,
     )
+    if code == 0 and ev.status == "complete":
+        prof_num = next((m for m in ev.measurements if m.kind == "acoustic-profile"), None)
+        if prof_num is not None:
+            mod_claim = _band_modulation_claim(
+                prof_num,
+                inputs[0].label,
+                inputs[0].format.duration_s,
+                start_s=transports[0].offset_s,
+                end_s=transports[0].offset_s + transports[0].duration_s,
+                scale="phrase" if focus is not None else "work",
+            )
+            if mod_claim is not None:
+                ev = replace(ev, claims=(*ev.claims, mod_claim))
+    return ev, code
 
 
 def ask(
@@ -681,19 +1604,129 @@ def ask(
     inputs = _identify_inputs([(audio_path, "A", "subject")])
     ctx_files, ctx_views = _contexts(contexts)
     focuses = {"A": focus} if focus is not None else {}
-    transports = _transports(inputs, options, focuses)
-    clips = {inp.label: _clip_info(inp, tr) for inp, tr in zip(inputs, transports, strict=True)}
-    profile = audio.acoustic_profile(inputs[0], focus)
-    prompt_m = _compact_profile(profile, transports[0].offset_s)
-    built = prompts.build(
-        "ask",
-        [_clip_view(inp, tr) for inp, tr in zip(inputs, transports, strict=True)],
-        question=question,
-        contexts=ctx_views,
-        measurements={"acoustic_profile": prompt_m} if prompt_m else None,
+    parsed_q = _parse_lettered_options(question)
+    q_stem = parsed_q[0] if parsed_q is not None else question
+    needs_full = (
+        bool(_TIMESTAMP_HINT_RE.search(q_stem))
+        or bool(_FORM_TIMELINE_RE.search(q_stem))
+        or bool(_STRUCTURAL_CHOICE_RE.search(question))
     )
+    use_long_roi = (
+        focus is None and not options.dry_run and inputs[0].format.duration_s > 90.0 and not needs_full
+    )
+    roi_sp = audio.select_roi_spans(inputs[0], max_spans=3, window_s=15.0) if use_long_roi else ()
+    transports: tuple[evidence.Transport, ...]
+    if roi_sp:
+        transports = (audio.wire_transport(inputs[0], options.cache_dir, roi_sp[0]),)
+    else:
+        transports = _transports(inputs, options, focuses)
+    profile = audio.acoustic_profile(inputs[0], focus)
     request = Request(
         question=question, focus=Focus(*focus) if focus else None, measures=(), counterbalance=False
+    )
+
+    q_lower = question.lower()
+    want_bands = any(w in q_lower for w in _BAND_HINT_WORDS) and "how many" not in q_lower
+    direct_ans, direct_claims, choice_wm, pre_replies, used_trs = _tier1_pre_choice(
+        inputs[0],
+        transports[0],
+        question,
+        profile,
+        options,
+        focus=focus,
+        include_bands=False,
+    )
+    if direct_ans is not None:
+        all_trs = tuple(used_trs) if used_trs else transports
+        producer = _producer(
+            options,
+            (),
+            "gemini-decision-1",
+            question,
+            {"type": "choice"},
+            decision_replies=pre_replies,
+        )
+        lims = _limitations(all_trs, ctx_files, inputs, True, (LIM_DECISION_PRE, LIM_CONFORMAL_SELECTIVE))
+        return (
+            _evidence(
+                task="ask",
+                status="complete",
+                request=request,
+                inputs=inputs,
+                contexts=ctx_files,
+                transports=all_trs,
+                measurements=(profile,),
+                claims=direct_claims,
+                answer=direct_ans,
+                summary=direct_claims[0].text if direct_claims else direct_ans,
+                producer=producer,
+                limitations=lims,
+            ),
+            0,
+        )
+
+    wm: dict[str, object] | None = choice_wm
+    if wm is None and not pre_replies:
+        wm, pre_replies = _tier1_pre_working_memory(inputs[0], transports[0], profile, options, focus=focus)
+    prompt_m = _compact_profile(profile, 0.0 if roi_sp else transports[0].offset_s)
+    prompt_bundle: dict[str, object] = {}
+    if prompt_m:
+        prompt_bundle["acoustic_profile"] = prompt_m
+    if wm:
+        prompt_bundle["decision_working_memory"] = wm
+    tier2_views = [_clip_view(inp, tr) for inp, tr in zip(inputs, transports, strict=True)]
+    tier2_trs = list(transports)
+    tier2_clips = {inp.label: _clip_info(inp, tr) for inp, tr in zip(inputs, transports, strict=True)}
+    if roi_sp:
+        tier2_views = []
+        tier2_trs = []
+        tier2_clips = {}
+        for idx_s, sp in enumerate(roi_sp):
+            rtr = transports[0] if idx_s == 0 else audio.wire_transport(inputs[0], options.cache_dir, sp)
+            lbl_s = inputs[0].label if idx_s == 0 else f"ROI_{idx_s + 1}"
+            tier2_views.append(
+                prompts.ClipView(
+                    lbl_s,
+                    inputs[0].role,
+                    rtr.duration_s,
+                    rtr.offset_s,
+                    inputs[0].format.duration_s,
+                    rtr.channels,
+                    note=None if idx_s == 0 else f"active excerpt {idx_s + 1} of clip A",
+                )
+            )
+            tier2_trs.append(rtr)
+            tier2_clips[lbl_s] = ClipInfo(
+                lbl_s, inputs[0].label, rtr.offset_s, rtr.duration_s, inputs[0].format.duration_s
+            )
+    if want_bands and not options.dry_run and inputs[0].format.duration_s <= 45.0:
+        span = focus if focus is not None else (0.0, min(inputs[0].format.duration_s, 15.0))
+        try:
+            bands = audio.diagnostic_register_bands(inputs[0], span, options.cache_dir, wire=True)
+            for lbl, btr in bands.items():
+                tier2_views.append(
+                    prompts.ClipView(
+                        lbl,
+                        "subject",
+                        btr.duration_s,
+                        btr.offset_s,
+                        inputs[0].format.duration_s,
+                        btr.channels,
+                        note=f"bandpass-isolated {lbl} working memory of clip A",
+                    )
+                )
+                tier2_trs.append(btr)
+                tier2_clips[lbl] = ClipInfo(
+                    lbl, inputs[0].label, btr.offset_s, btr.duration_s, inputs[0].format.duration_s
+                )
+        except audio.AudioError:
+            pass
+    built = prompts.build(
+        "ask",
+        tier2_views,
+        question=question,
+        contexts=ctx_views,
+        measurements=prompt_bundle or None,
     )
     return _run_single(
         task="ask",
@@ -701,12 +1734,16 @@ def ask(
         contexts=ctx_files,
         brief=None,
         request=request,
-        transports=transports,
+        transports=tier2_trs,
         measurements=(profile,),
-        clips=clips,
+        clips=tier2_clips,
         built=built,
         options=options,
         post=None,
+        base_limitations=(LIM_DECISION_PRE,) if pre_replies else (),
+        pre_decision_replies=pre_replies,
+        ctx_views=ctx_views,
+        profile=profile,
     )
 
 
@@ -735,6 +1772,10 @@ def _run_single(
     ]
     | None = None,
     base_limitations: Sequence[str] = (),
+    pre_decision_replies: Sequence[gemini.DecisionReply] = (),
+    ctx_views: Sequence[prompts.ContextView] = (),
+    profile: Measurement | None = None,
+    swapped_transports: Sequence[evidence.Transport] | None = None,
 ) -> tuple[Evidence, int]:
     extra_limitations: list[str] = list(base_limitations)
     try:
@@ -759,6 +1800,7 @@ def _run_single(
     summary = ""
     answer = None
     producer = None
+    all_decision_replies: list[gemini.DecisionReply] = list(pre_decision_replies)
     if reply is None:
         extra_limitations.append(LIM_DRY_RUN)
         status = "partial"
@@ -776,6 +1818,18 @@ def _run_single(
             replies += f_replies
             extra_limitations.extend(f_limits)
             extra_prompts.extend(f_prompts)
+        if claims and not options.dry_run:
+            claims, post_d_replies, post_lims = _tier1_post_atomic_check(
+                claims,
+                transports,
+                ctx_views,
+                profile,
+                options,
+                swapped_transports=swapped_transports,
+                inputs=inputs,
+            )
+            all_decision_replies.extend(post_d_replies)
+            extra_limitations.extend(post_lims)
         summary = str(reply.payload.get("summary") or "")
         raw_answer = reply.payload.get("answer")
         if isinstance(raw_answer, str):
@@ -789,6 +1843,7 @@ def _run_single(
             built.prompt,
             built.schema,
             extra_instructions=[(p.system, p.prompt, p.schema) for p in extra_prompts],
+            decision_replies=all_decision_replies,
         )
         status = "complete"
     limitations = _limitations(transports, contexts, inputs, reply is not None, extra_limitations)
@@ -972,12 +2027,17 @@ def _mushra_candidates(
     hi = min(ref_input.format.duration_s, span[1])
     if hi <= lo:
         lo, hi = 0.0, min(ref_input.format.duration_s, 10.0)
+    use_wire = not options.dry_run
     tr_ref = (
         ref_transport
         if ref_transport is not None
-        else audio.transport(ref_input, options.cache_dir, (lo, hi))
+        else (
+            audio.wire_transport(ref_input, options.cache_dir, (lo, hi))
+            if use_wire
+            else audio.transport(ref_input, options.cache_dir, (lo, hi))
+        )
     )
-    tr_anc = audio.diagnostic_mushra_anchor(ref_input, (lo, hi), options.cache_dir)
+    tr_anc = audio.diagnostic_mushra_anchor(ref_input, (lo, hi), options.cache_dir, wire=use_wire)
     digest = hashlib.sha256(f"{ref_input.sha256}:{lo:.2f}:{hi:.2f}".encode()).digest()
     ref_first = (digest[0] % 2) == 0
     labels = ("C1", "C2")
@@ -1119,8 +2179,17 @@ def _build_diagnostic_probe(
     tuple[str, str] | None,
 ]:
     """Build matched excerpts plus symmetric diagnostic audio transforms and MUSHRA blind anchors."""
-    tr_a = audio.transport(inputs[0], options.cache_dir, window_a)
-    tr_b = audio.transport(inputs[1], options.cache_dir, window_b)
+    use_wire = not options.dry_run
+    tr_a = (
+        audio.wire_transport(inputs[0], options.cache_dir, window_a)
+        if use_wire
+        else audio.transport(inputs[0], options.cache_dir, window_a)
+    )
+    tr_b = (
+        audio.wire_transport(inputs[1], options.cache_dir, window_b)
+        if use_wire
+        else audio.transport(inputs[1], options.cache_dir, window_b)
+    )
     if swapped:
         views = [_clip_view(inputs[1], tr_b), _clip_view(inputs[0], tr_a)]
         transports = [tr_b, tr_a]
@@ -1142,7 +2211,7 @@ def _build_diagnostic_probe(
         lag = float(diff.result.get("lag_s", 0.0))
         try:
             tr_res, _gain_db = audio.diagnostic_residual(
-                inputs[0], inputs[1], lag, window_a, options.cache_dir
+                inputs[0], inputs[1], lag, window_a, options.cache_dir, wire=use_wire
             )
             views.append(
                 prompts.ClipView(
@@ -1179,8 +2248,12 @@ def _build_diagnostic_probe(
             metrics: Mapping[str, Any] = raw_metrics if isinstance(raw_metrics, Mapping) else {}
             if kind == "stereo" and max(inputs[0].format.channels, inputs[1].format.channels) >= 2:
                 try:
-                    tr_sa, _ = audio.diagnostic_mid_side(inputs[0], window_a, "side", options.cache_dir)
-                    tr_sb, _ = audio.diagnostic_mid_side(inputs[1], window_b, "side", options.cache_dir)
+                    tr_sa, _ = audio.diagnostic_mid_side(
+                        inputs[0], window_a, "side", options.cache_dir, wire=use_wire
+                    )
+                    tr_sb, _ = audio.diagnostic_mid_side(
+                        inputs[1], window_b, "side", options.cache_dir, wire=use_wire
+                    )
                     _append_pair(
                         (
                             prompts.ClipView(
@@ -1229,10 +2302,10 @@ def _build_diagnostic_probe(
                 if n_a >= 4096 and n_b >= 4096:
                     try:
                         tr_slow_a = audio.diagnostic_time_stretch(
-                            inputs[0], window_a, slow_rate, options.cache_dir
+                            inputs[0], window_a, slow_rate, options.cache_dir, wire=use_wire
                         )
                         tr_slow_b = audio.diagnostic_time_stretch(
-                            inputs[1], window_b, slow_rate, options.cache_dir
+                            inputs[1], window_b, slow_rate, options.cache_dir, wire=use_wire
                         )
                         _append_pair(
                             (
@@ -1290,10 +2363,10 @@ def _build_diagnostic_probe(
                     f_lo, f_hi = f_pk * 0.7, f_pk * 1.4
                     try:
                         tr_ba, _ = audio.diagnostic_band_isolate(
-                            inputs[0], window_a, f_lo, f_hi, options.cache_dir
+                            inputs[0], window_a, f_lo, f_hi, options.cache_dir, wire=use_wire
                         )
                         tr_bb, _ = audio.diagnostic_band_isolate(
-                            inputs[1], window_b, f_lo, f_hi, options.cache_dir
+                            inputs[1], window_b, f_lo, f_hi, options.cache_dir, wire=use_wire
                         )
                         _append_pair(
                             (
@@ -1408,6 +2481,9 @@ def compare(
 
     # Empirical region-level A/B symmetry check for deterministic diagnoses under --counterbalance
     det_claims = _diagnosis_claims(diff, diff_id, id_prefix="m")
+    fusion_d_replies: list[gemini.DecisionReply] = []
+    if diff.result.get("available") and diff.result.get("audible_change") and det_claims:
+        det_claims, fusion_d_replies = _tier1_fuse_compare_diagnoses(inputs, diff, det_claims, options)
     if counterbalance and diff.result.get("available") and diff.result.get("audible_change"):
         diff_rev = audio.signal_difference(inputs[1], inputs[0])
         rev_claims = _diagnosis_claims(diff_rev, diff_id, label_a="B", label_b="A", id_prefix="mk")
@@ -1447,6 +2523,21 @@ def compare(
         else:
             parts_s = [c.text for c in all_det[:4]]
             summary = " ".join(parts_s) if parts_s else "Measured acoustic difference diagnosed."
+        det_producer = (
+            _producer(
+                options,
+                (),
+                "gemini-decision-1",
+                "compare-fusion",
+                {"type": "noul"},
+                decision_replies=fusion_d_replies,
+            )
+            if fusion_d_replies
+            else None
+        )
+        det_lims = [*extra, LIM_DETERMINISTIC]
+        if fusion_d_replies:
+            det_lims.append(LIM_DECISION_PRE)
         return (
             _evidence(
                 task="compare",
@@ -1457,7 +2548,8 @@ def compare(
                 measurements=measurements,
                 claims=all_det,
                 summary=summary,
-                limitations=_limitations((), ctx_files, inputs, False, [*extra, LIM_DETERMINISTIC]),
+                producer=det_producer,
+                limitations=_limitations((), ctx_files, inputs, bool(fusion_d_replies), det_lims),
             ),
             0,
         )
@@ -1705,14 +2797,50 @@ def compare(
                 3,
             )
         all_p_claims = (*batch.claims, *det_claims, *stem_claims)
+        p_d_replies: list[gemini.DecisionReply] = list(fusion_d_replies)
+        p_transports = list(batch.transports)
+        if batch.claims and not options.dry_run:
+            p_swapped = (
+                (batch.transports[1], batch.transports[0], *batch.transports[2:4])
+                if len(batch.transports) >= 2 and batch.transports[0].input != batch.transports[1].input
+                else None
+            )
+            ver_claims, post_p_reps, post_p_lims = _tier1_post_atomic_check(
+                batch.claims,
+                batch.transports,
+                ctx_views,
+                None,
+                options,
+                swapped_transports=p_swapped,
+                inputs=inputs,
+            )
+            all_p_claims = (*ver_claims, *det_claims, *stem_claims)
+            p_d_replies.extend(post_p_reps)
+            probe_lims.extend(post_p_lims)
+        if mushra and not options.dry_run:
+            stat_m = _tier1_multi_anchor_mushra(inputs[0], options)
+            if stat_m is not None:
+                m_pass, _p_null, m_detail, m_d_reps, m_trs = stat_m
+                p_d_replies.extend(m_d_reps)
+                p_transports.extend(m_trs)
+                all_p_claims, m_drop = evidence.apply_mushra_screen(
+                    all_p_claims,
+                    hidden_ref_ok=m_pass,
+                    hidden_anchor_ok=m_pass,
+                    detail=m_detail,
+                    measurement_id=diff_id,
+                )
+                if not m_pass:
+                    probe_lims.append(f"{LIM_MUSHRA_FAILED}: intercepted {len(m_drop)} claims ({m_detail})")
         if batch.completed_units > 0:
             probe_lims.append(LIM_FOLLOW_UP)
+        mushra_failed_p = any(lim.startswith(LIM_MUSHRA_FAILED) for lim in probe_lims)
         p_summary = (
             batch.trusted_summaries[0]
-            if batch.trusted_summaries
+            if batch.trusted_summaries and not mushra_failed_p
             else _fallback_summary(
                 all_p_claims,
-                had_mushra_fail=batch.had_mushra_fail,
+                had_mushra_fail=batch.had_mushra_fail or mushra_failed_p,
                 had_order_intercept=batch.had_order_intercept,
             )
         )
@@ -1724,6 +2852,7 @@ def compare(
                 batch.prompts[0].prompt,
                 batch.prompts[0].schema,
                 extra_instructions=[(p.system, p.prompt, p.schema) for p in batch.prompts[1:]],
+                decision_replies=p_d_replies,
             )
             if batch.replies and batch.prompts
             else None
@@ -1735,14 +2864,12 @@ def compare(
                 request=request,
                 inputs=inputs,
                 contexts=ctx_files,
-                transports=batch.transports,
+                transports=p_transports,
                 measurements=measurements,
                 claims=all_p_claims,
                 summary=p_summary,
                 producer=producer_p,
-                limitations=_limitations(
-                    batch.transports, ctx_files, inputs, bool(batch.replies), probe_lims
-                ),
+                limitations=_limitations(p_transports, ctx_files, inputs, bool(batch.replies), probe_lims),
             ),
             0,
         )
@@ -1836,6 +2963,9 @@ def compare(
                 post=post,
                 follow_up=follow_ups,
                 base_limitations=extra,
+                pre_decision_replies=fusion_d_replies,
+                ctx_views=ctx_views,
+                swapped_transports=(transports[1], transports[0]),
             )
             if (
                 code == 0
@@ -1879,9 +3009,39 @@ def compare(
                 m_claims, reply_m.payload, main_mushra_expected, diff_id
             )
             extra_m.extend(m_lims)
+            m_d_replies: list[gemini.DecisionReply] = list(fusion_d_replies)
             m_replies = [reply_m]
             f_batch = _follow_up_batch(m_claims)
             m_claims = (*m_claims, *f_batch.claims)
+            if m_claims:
+                m_claims, post_m_reps, post_m_lims = _tier1_post_atomic_check(
+                    m_claims,
+                    transports,
+                    ctx_views,
+                    None,
+                    options,
+                    swapped_transports=(transports[1], transports[0]),
+                    inputs=inputs,
+                )
+                m_d_replies.extend(post_m_reps)
+                extra_m.extend(post_m_lims)
+            stat_mushra_ok = True
+            stat_m = _tier1_multi_anchor_mushra(inputs[0], options)
+            if stat_m is not None:
+                sm_pass, _p_null, sm_detail, sm_reps, sm_trs = stat_m
+                m_d_replies.extend(sm_reps)
+                all_trs.extend(sm_trs)
+                m_claims, sm_drop = evidence.apply_mushra_screen(
+                    m_claims,
+                    hidden_ref_ok=sm_pass,
+                    hidden_anchor_ok=sm_pass,
+                    detail=sm_detail,
+                    measurement_id=diff_id,
+                )
+                if not sm_pass:
+                    stat_mushra_ok = False
+                    main_mushra_ok = False
+                    extra_m.append(f"{LIM_MUSHRA_FAILED}: intercepted {len(sm_drop)} claims ({sm_detail})")
             if probe_mode != "always" and (det_claims or stem_claims):
                 m_claims = (*m_claims, *det_claims, *stem_claims)
             all_trs.extend(f_batch.transports)
@@ -1890,12 +3050,12 @@ def compare(
             main_raw_summary = str(reply_m.payload.get("summary") or "") if main_mushra_ok else ""
             if main_raw_summary:
                 m_summary = main_raw_summary
-            elif f_batch.trusted_summaries:
+            elif stat_mushra_ok and f_batch.trusted_summaries:
                 m_summary = f_batch.trusted_summaries[0]
             else:
                 m_summary = _fallback_summary(
                     m_claims,
-                    had_mushra_fail=(not main_mushra_ok) or f_batch.had_mushra_fail,
+                    had_mushra_fail=(not main_mushra_ok) or (not stat_mushra_ok) or f_batch.had_mushra_fail,
                     had_order_intercept=f_batch.had_order_intercept,
                 )
             m_producer = _producer(
@@ -1905,6 +3065,7 @@ def compare(
                 built.prompt,
                 built.schema,
                 extra_instructions=[(p.system, p.prompt, p.schema) for p in f_batch.prompts],
+                decision_replies=m_d_replies,
             )
             m_status = "complete"
         return (
@@ -2053,6 +3214,39 @@ def compare(
                 had_order_intercept=bool(intercepted) or f_batch.had_order_intercept,
             )
         all_cb_prompts = [*main_prompts, *f_batch.prompts]
+        cb_d_replies: list[gemini.DecisionReply] = list(fusion_d_replies)
+        if claims and not options.dry_run:
+            claims, post_cb_replies, post_cb_lims = _tier1_post_atomic_check(
+                claims,
+                transports,
+                ctx_views,
+                None,
+                options,
+                swapped_transports=(transports[1], transports[0]),
+                inputs=inputs,
+            )
+            cb_d_replies.extend(post_cb_replies)
+            extra_limitations.extend(post_cb_lims)
+        if mushra and not options.dry_run:
+            stat_m = _tier1_multi_anchor_mushra(inputs[0], options)
+            if stat_m is not None:
+                m_pass, _p_null, m_detail, m_d_reps, m_trs = stat_m
+                cb_d_replies.extend(m_d_reps)
+                all_cb_transports.extend(m_trs)
+                claims, m_dropped = evidence.apply_mushra_screen(
+                    claims,
+                    hidden_ref_ok=m_pass,
+                    hidden_anchor_ok=m_pass,
+                    detail=m_detail,
+                    measurement_id=diff_id,
+                )
+                if not m_pass:
+                    extra_limitations.append(
+                        f"{LIM_MUSHRA_FAILED}: intercepted {len(m_dropped)} claims ({m_detail})"
+                    )
+                    summary = _fallback_summary(
+                        claims, had_mushra_fail=True, had_order_intercept=bool(intercepted)
+                    )
         producer = _producer(
             options,
             replies,
@@ -2060,6 +3254,7 @@ def compare(
             all_cb_prompts[0].prompt,
             all_cb_prompts[0].schema,
             extra_instructions=[(p.system, p.prompt, p.schema) for p in all_cb_prompts[1:]],
+            decision_replies=cb_d_replies,
         )
     extra_limitations.extend(_problems_limitations(problems))
     limitations = _limitations(all_cb_transports, ctx_files, inputs, bool(replies), extra_limitations)
@@ -2099,27 +3294,139 @@ def investigate(
     transports = _transports(inputs, options, {"A": focus})
     clips = {inp.label: _clip_info(inp, tr) for inp, tr in zip(inputs, transports, strict=True)}
     measurements = audio.describe(inputs[0], focus, kinds)
-    prompt_measurements = {m.kind: _clip_relative(m.result, focus[0]) for m in measurements}
+    prompt_measurements: dict[str, object] = {
+        m.kind: _clip_relative(m.result, focus[0]) for m in measurements
+    }
+    request = Request(question=question, focus=Focus(*focus), measures=kinds, counterbalance=False)
+
+    pre_replies: list[gemini.DecisionReply] = []
+    used_trs: list[evidence.Transport] = []
+    if question is not None:
+        direct_ans, direct_claims, choice_wm, pre_replies, used_trs = _tier1_pre_choice(
+            inputs[0],
+            transports[0],
+            question,
+            None,
+            options,
+            focus=focus,
+            include_bands=True,
+            include_slow=True,
+        )
+        if direct_ans is not None:
+            all_trs = tuple(used_trs) if used_trs else transports
+            producer = _producer(
+                options,
+                (),
+                "gemini-decision-1",
+                question,
+                {"type": "choice"},
+                decision_replies=pre_replies,
+            )
+            lims = _limitations(all_trs, ctx_files, inputs, True, (LIM_DECISION_PRE, LIM_CONFORMAL_SELECTIVE))
+            return (
+                _evidence(
+                    task="investigate",
+                    status="complete",
+                    request=request,
+                    inputs=inputs,
+                    contexts=ctx_files,
+                    transports=all_trs,
+                    measurements=measurements,
+                    claims=direct_claims,
+                    answer=direct_ans,
+                    summary=direct_claims[0].text if direct_claims else direct_ans,
+                    producer=producer,
+                    limitations=lims,
+                ),
+                0,
+            )
+        if choice_wm:
+            prompt_measurements["decision_working_memory"] = choice_wm
+
+    views_inv = [_clip_view(inp, tr) for inp, tr in zip(inputs, transports, strict=True)]
+    trs_inv = list(transports)
+    clips_inv = dict(clips)
+    # Attach orthogonal REG_LOW/MID/HIGH + 0.5x SLOW diagnostic clips on focused question escalation
+    if (pre_replies or question is not None) and not options.dry_run and (focus[1] - focus[0]) <= 20.0:
+        try:
+            bands = audio.diagnostic_register_bands(inputs[0], focus, options.cache_dir, wire=True)
+            for lbl, btr in bands.items():
+                views_inv.append(
+                    prompts.ClipView(
+                        lbl,
+                        "subject",
+                        btr.duration_s,
+                        btr.offset_s,
+                        inputs[0].format.duration_s,
+                        btr.channels,
+                        note=f"bandpass-isolated {lbl} working memory of focus clip A",
+                    )
+                )
+                trs_inv.append(btr)
+                clips_inv[lbl] = ClipInfo(
+                    lbl, inputs[0].label, btr.offset_s, btr.duration_s, inputs[0].format.duration_s
+                )
+        except audio.AudioError:
+            pass
+        if (focus[1] - focus[0]) <= 15.0:
+            try:
+                f_len = focus[1] - focus[0]
+                if f_len <= 10.0:
+                    slow_span = focus
+                else:
+                    mid_f = 0.5 * (focus[0] + focus[1])
+                    slow_span = (max(focus[0], mid_f - 5.0), min(focus[1], mid_f + 5.0))
+                tr_slow = audio.diagnostic_time_stretch(
+                    inputs[0], slow_span, 0.5, options.cache_dir, wire=True
+                )
+                views_inv.append(
+                    prompts.ClipView(
+                        "SLOW",
+                        "subject",
+                        tr_slow.duration_s,
+                        tr_slow.offset_s,
+                        inputs[0].format.duration_s,
+                        tr_slow.channels,
+                        note=(
+                            "0.5x pitch-preserving slowed playback of focus clip A; "
+                            "give times relative to this clip"
+                        ),
+                    )
+                )
+                trs_inv.append(tr_slow)
+                clips_inv["SLOW"] = ClipInfo(
+                    "SLOW",
+                    inputs[0].label,
+                    tr_slow.offset_s,
+                    tr_slow.duration_s,
+                    inputs[0].format.duration_s,
+                    time_scale=0.5,
+                )
+            except audio.AudioError:
+                pass
+
     built = prompts.build(
         "investigate",
-        [_clip_view(inp, tr) for inp, tr in zip(inputs, transports, strict=True)],
+        views_inv,
         question=question,
         contexts=ctx_views,
         measurements=prompt_measurements,
     )
-    request = Request(question=question, focus=Focus(*focus), measures=kinds, counterbalance=False)
     return _run_single(
         task="investigate",
         inputs=inputs,
         contexts=ctx_files,
         brief=None,
         request=request,
-        transports=transports,
+        transports=trs_inv,
         measurements=measurements,
-        clips=clips,
+        clips=clips_inv,
         built=built,
         options=options,
         post=None,
+        base_limitations=(LIM_DECISION_PRE,) if pre_replies else (),
+        pre_decision_replies=pre_replies,
+        ctx_views=ctx_views,
     )
 
 
@@ -2410,28 +3717,51 @@ def review(
             )
         if "stl-protect" in by_kind:
             extra_det.extend(_stl_claims(by_kind["stl-protect"], subject_input.label, id_prefix="stl_"))
+        rev_d_replies: list[gemini.DecisionReply] = []
+        if claims and not options.dry_run:
+            claims, post_r_replies, post_r_lims = _tier1_post_atomic_check(
+                claims, transports, ctx_views, profile_m, options, inputs=inputs
+            )
+            rev_d_replies.extend(post_r_replies)
+            extra.extend(post_r_lims)
         claims = (*claims, *extra_det)
 
         assessable = [c for c in claims if c.status != "contradicted"]
-        lines = [(i, _format_claim_for_assessment(c)) for i, c in enumerate(assessable)]
-        built2 = prompts.build_assessment(brief_view, lines)
-        try:
-            reply2 = _listen_or_dry(options, built2, ())
-        except gemini.ProviderError as exc:
-            return failed(exc)
-        assert reply2 is not None
-        assessments, assess_problems = _assessments_from_model(reply2.payload, brief, assessable)
-        problems = (*problems, *assess_problems)
-        extra.extend(_problems_limitations(problems))
-        summary = str(reply2.payload.get("summary") or "")
-        producer = _producer(
-            options,
-            [reply, reply2],
-            built.system,
-            built.prompt,
-            built.schema,
-            extra_instructions=[(built2.system, built2.prompt, built2.schema)],
-        )
+        tier1_p2 = _tier1_review_pass2(brief, brief_view, assessable, options)
+        if tier1_p2 is not None:
+            assessments, summary, p2_d_replies = tier1_p2
+            rev_d_replies.extend(p2_d_replies)
+            extra.extend(_problems_limitations(problems))
+            extra.append(LIM_CONFORMAL_SELECTIVE)
+            producer = _producer(
+                options,
+                [reply],
+                built.system,
+                built.prompt,
+                built.schema,
+                decision_replies=rev_d_replies,
+            )
+        else:
+            lines = [(i, _format_claim_for_assessment(c)) for i, c in enumerate(assessable)]
+            built2 = prompts.build_assessment(brief_view, lines)
+            try:
+                reply2 = _listen_or_dry(options, built2, ())
+            except gemini.ProviderError as exc:
+                return failed(exc)
+            assert reply2 is not None
+            assessments, assess_problems = _assessments_from_model(reply2.payload, brief, assessable)
+            problems = (*problems, *assess_problems)
+            extra.extend(_problems_limitations(problems))
+            summary = str(reply2.payload.get("summary") or "")
+            producer = _producer(
+                options,
+                [reply, reply2],
+                built.system,
+                built.prompt,
+                built.schema,
+                extra_instructions=[(built2.system, built2.prompt, built2.schema)],
+                decision_replies=rev_d_replies,
+            )
         status = "complete"
     limitations = _limitations(transports, ctx_files, inputs, reply is not None, extra)
     return (

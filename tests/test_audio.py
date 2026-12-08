@@ -891,3 +891,149 @@ def test_acoustic_profile_octave_bands_and_rolloff():
     assert p_dull["spectral_rolloff85_hz"] < 1200.0
     assert p_open["spectral_center_hz"] > p_dull["spectral_center_hz"]
     assert -25.0 < p_open["overall_level_db"] < -5.0
+
+
+def test_wire_transport_register_bands_mushra_anchors_and_roi(wav_factory, tmp_path):
+    sr = 48000
+    t = np.arange(int(6.0 * sr)) / sr
+    # Pulsing sub-bass (60 Hz) + continuous mid pad (250 Hz) + pulsing high melody (1000 Hz)
+    env_pulse = np.exp(-5.0 * ((t * 2.0) % 1.0))
+    sig = (
+        0.25 * env_pulse * np.sin(2 * np.pi * 60.0 * t)
+        + 0.20 * np.sin(2 * np.pi * 250.0 * t)
+        + 0.15 * env_pulse * np.sin(2 * np.pi * 1000.0 * t)
+    )
+    wav = wav_factory(np.stack([sig, sig], axis=1))
+    inp = _id(wav)
+    cache = tmp_path / "cache"
+
+    # Wire transport downmixes to lightweight 16 kHz mono inline format
+    tr_wire = audio.wire_transport(inp, cache, None)
+    assert tr_wire.channels == 1
+    assert tr_wire.sample_rate == 16000
+    assert Path(tr_wire.path).stat().st_size < Path(wav).stat().st_size // 5
+    # Excerpt wire transport and cache reuse
+    tr_ex = audio.wire_transport(inp, cache, (1.0, 3.0))
+    assert tr_ex.operation == "excerpt" and tr_ex.duration_s == pytest.approx(2.0, abs=1e-2)
+    assert audio.wire_transport(inp, cache, (1.0, 3.0)).sha256 == tr_ex.sha256
+
+    # Orthogonal register bands & 5-anchor MUSHRA set
+    bands = audio.diagnostic_register_bands(inp, (0.5, 3.5), cache, wire=True)
+    assert set(bands) == {"REG_LOW", "REG_MID", "REG_HIGH"}
+    anchors = audio.diagnostic_mushra_anchor_set(inp, (0.5, 3.5), cache, wire=True)
+    assert set(anchors) == {"ref", "lp_3500", "lp_1200", "lp_700", "hp_1800"}
+
+    # RoI selection
+    spans = audio.select_roi_spans(inp, max_spans=2, window_s=2.0)
+    assert len(spans) == 2 and spans[0][0] < spans[1][0]
+    assert spans[1][0] >= spans[0][1]
+
+    # Band modulation depth separates articulated pulsing bands from steady mid pad
+    prof = audio.acoustic_profile(inp).result
+    assert prof["band_voice_clarity"]["sub_bass"] == "articulated"
+    assert prof["band_voice_clarity"]["high"] == "articulated"
+    assert prof["band_voice_clarity"]["mid"] == "steady"
+    assert prof["band_modulation_db"]["high"] > prof["band_modulation_db"]["mid"] + 5.0
+
+
+def test_wire_resample_anti_aliasing_44100_to_16000():
+    """Band-limited FFT resampling rejects above-Nyquist energy on 44.1->16 kHz and handles tiny tails."""
+    sr_in, sr_out = 44100, 16000
+    t = np.arange(sr_in) / sr_in
+    # 12 kHz tone is above 8 kHz target Nyquist and must be strongly attenuated (not aliased to 4 kHz)
+    hi_tone = 0.8 * np.sin(2 * np.pi * 12000.0 * t)
+    lo_tone = 0.8 * np.sin(2 * np.pi * 1000.0 * t)
+    out_hi = audio._resample_mono_block(hi_tone, sr_in, sr_out)
+    out_lo = audio._resample_mono_block(lo_tone, sr_in, sr_out)
+    rms_hi = float(np.sqrt(np.mean(out_hi**2)))
+    rms_lo = float(np.sqrt(np.mean(out_lo**2)))
+    assert rms_lo > 0.45
+    assert 20.0 * np.log10(max(rms_hi, 1e-12) / rms_lo) < -40.0
+    # Tiny tail blocks still produce non-empty output
+    tiny = audio._resample_mono_block(np.array([0.1, 0.2], dtype=np.float32), 48000, 16000)
+    assert tiny.size >= 1
+
+
+def test_balance_vs_attack_disambiguation(tmp_path):
+    """Sustained voice-level balance drop with percussive bell notes must classify as dynamics, not attack."""
+    sr = 48000
+    t = np.arange(int(6.0 * sr)) / sr
+    # Voice 1: multi-note melodic bell line with sharp attacks; Voice 2: lower accompaniment
+    v1 = np.zeros_like(t)
+    notes = (523.25, 659.25, 783.99, 987.77, 880.0, 698.46, 587.33, 1046.5, 932.33, 739.99, 622.25, 830.61)
+    step = 6.0 / len(notes)
+    for i, hz in enumerate(notes):
+        loc = t - i * step
+        on = (loc >= 0.0) & (loc < step)
+        env = np.exp(-3.5 * loc[on] / step) * np.minimum(1.0, loc[on] / 0.008)
+        v1[on] = env * (np.sin(2 * np.pi * hz * loc[on]) + 0.35 * np.sin(4 * np.pi * hz * loc[on]))
+    v2 = 0.14 * np.sin(2 * np.pi * 196.0 * t) + 0.10 * np.sin(2 * np.pi * 293.7 * t)
+    a = np.stack([0.50 * v1 + v2, 0.50 * v1 + v2], axis=1)
+    b = np.stack([0.16 * v1 + v2, 0.16 * v1 + v2], axis=1)  # voice-balance drop (~-10 dB on v1, ~-4 dB mix)
+    pa, pb = tmp_path / "bal_a.wav", tmp_path / "bal_b.wav"
+    write_wav(pa, a, sr)
+    write_wav(pb, b, sr)
+    diff = audio.signal_difference(_id(pa, "A", "before"), _id(pb, "B", "after"))
+    assert diff.result["audible_change"] is True
+    assert any(d["aspect"] == "dynamics" for d in diff.result["diagnoses"])
+
+
+def test_wire_transport_non_mpeg_sample_rates(tmp_path):
+    """Wire transport snaps non-MPEG rates (<8 kHz or 10/14 kHz) to valid MPEG rates without failing."""
+    cache = tmp_path / "cache"
+    for sr, expected_sr in ((4000, 8000), (10000, 11025), (14000, 16000)):
+        t = np.arange(sr * 2) / sr
+        p = tmp_path / f"sr_{sr}.wav"
+        write_wav(p, 0.3 * np.sin(2 * np.pi * 440.0 * t)[:, None], sr)
+        inp = _id(p)
+        tr = audio.wire_transport(inp, cache, None)
+        assert tr.channels == 1
+        assert tr.sample_rate == expected_sr
+        assert Path(tr.path).is_file() and Path(tr.path).stat().st_size > 0
+        bands = audio.diagnostic_register_bands(inp, (0.0, 1.5), cache, wire=True)
+        assert bands and all(b.sample_rate == expected_sr for b in bands.values())
+
+
+def test_select_roi_spans_silence_and_boundaries(tmp_path):
+    """select_roi_spans skips silent strata, avoids silence-floor traps, and handles non-integer windows."""
+    sr = 8000
+    # 1. 60s leading silence + 60s tone (3x15s): zero spans may land in pure silence
+    sig_a = np.concatenate([np.zeros(60 * sr), 0.4 * np.sin(2 * np.pi * 440.0 * np.arange(60 * sr) / sr)])
+    pa = tmp_path / "lead_sil_120.wav"
+    write_wav(pa, sig_a[:, None], sr)
+    spans_a = audio.select_roi_spans(_id(pa), max_spans=3, window_s=15.0)
+    assert len(spans_a) == 3
+    assert all(s >= 59.0 for s, _ in spans_a)
+    assert all(spans_a[i + 1][0] >= spans_a[i][1] for i in range(len(spans_a) - 1))
+
+    # 2. 25s leading silence + 25s tone (1x20s): must not fall into leading silence
+    sig_b = np.concatenate([np.zeros(25 * sr), 0.4 * np.sin(2 * np.pi * 440.0 * np.arange(25 * sr) / sr)])
+    pb = tmp_path / "lead_sil_50.wav"
+    write_wav(pb, sig_b[:, None], sr)
+    spans_b = audio.select_roi_spans(_id(pb), max_spans=1, window_s=20.0)
+    assert (
+        len(spans_b) == 1 and spans_b[0][0] >= 24.0 and spans_b[0][1] - spans_b[0][0] == pytest.approx(20.0)
+    )
+
+    # 3. Late activity (48s silence + 2s tone, 1x20s): must cover the active tail
+    sig_f = np.concatenate([np.zeros(48 * sr), 0.4 * np.sin(2 * np.pi * 440.0 * np.arange(2 * sr) / sr)])
+    pf = tmp_path / "late_tail_50.wav"
+    write_wav(pf, sig_f[:, None], sr)
+    spans_f = audio.select_roi_spans(_id(pf), max_spans=1, window_s=20.0)
+    assert len(spans_f) == 1 and spans_f[0][1] >= 49.0
+
+    # 4. Non-integer window_s (3.4s on 6.5s tone, max_spans=2) keeps both spans
+    sig_c = 0.4 * np.sin(2 * np.pi * 440.0 * np.arange(int(6.5 * sr)) / sr)
+    pc = tmp_path / "nonint_65.wav"
+    write_wav(pc, sig_c[:, None], sr)
+    ic = _id(pc)
+    spans_c = audio.select_roi_spans(ic, max_spans=2, window_s=3.4)
+    assert len(spans_c) == 2 and spans_c[0][0] < spans_c[1][0]
+
+    # 5. Zero max_spans or window_s returns empty tuple; all-silent track still returns valid spans
+    assert audio.select_roi_spans(ic, max_spans=0, window_s=2.0) == ()
+    assert audio.select_roi_spans(ic, max_spans=2, window_s=0.0) == ()
+    ps = tmp_path / "all_silent.wav"
+    write_wav(ps, np.zeros((60 * sr, 1)), sr)
+    spans_s = audio.select_roi_spans(_id(ps), max_spans=2, window_s=15.0)
+    assert len(spans_s) == 2 and spans_s[1][0] >= spans_s[0][1]

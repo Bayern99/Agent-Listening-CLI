@@ -67,6 +67,9 @@ DIFFERENCE_CHECK = "signal-difference"
 ORDER_CHECK = "order-consistency"
 MUSHRA_CHECK = "mushra-calibration"
 STL_CHECK = "stl-protect"
+ATOMIC_CHECK = "atomic-decision-check"
+CONTEXT_CHECK = "context-attribution"
+CONFORMAL_CHECK = "conformal-selective"
 
 DETERMINISTIC_CHECKS = (IDENTITY_CHECK, DIFFERENCE_CHECK)
 
@@ -823,6 +826,138 @@ def apply_mushra_screen(
         else:
             intercepted.append(tagged)
     return tuple(kept), tuple(intercepted)
+
+
+def fuse_log_odds(dsp_logit: float, decision_prob: float, *, weight: float = 1.0) -> float:
+    """Bayesian log-odds fusion of a DSP logit with a calibrated Decision-1 probability."""
+    raw_p = float(decision_prob)
+    raw_l = float(dsp_logit)
+    p = min(max(raw_p if math.isfinite(raw_p) else 0.5, 0.01), 0.99)
+    base_l = raw_l if math.isfinite(raw_l) else 0.0
+    logit = base_l + float(weight) * math.log(p / (1.0 - p))
+    clipped = min(max(logit, -30.0), 30.0)
+    return 1.0 / (1.0 + math.exp(-clipped))
+
+
+def conformal_select(
+    probs: Mapping[str, float],
+    *,
+    min_confidence: float = 0.58,
+    min_margin: float = 0.20,
+    default: str = "unclear",
+) -> tuple[str, float, float, bool]:
+    """Selective prediction over calibrated probabilities; abstains to `default` below threshold."""
+    if not probs:
+        return default, 0.0, 0.0, False
+    ranked = sorted(probs.items(), key=lambda kv: (-float(kv[1]), kv[0]))
+    top_label, top_prob = ranked[0][0], float(ranked[0][1])
+    second_prob = float(ranked[1][1]) if len(ranked) > 1 else 0.0
+    margin = round(top_prob - second_prob, 9)
+    accepted = top_prob + 1e-12 >= min_confidence and margin >= min_margin
+    return (top_label if accepted else default), round(top_prob, 4), round(margin, 4), accepted
+
+
+def apply_atomic_checks(
+    claims: Sequence[Claim],
+    scores: Mapping[str, Mapping[str, float]],
+    *,
+    support_threshold: float = 0.35,
+    symmetry_tol: float = 0.25,
+    context_margin: float = 0.20,
+) -> tuple[tuple[Claim, ...], tuple[str, ...]]:
+    """Attach orthogonal Decision-1 atomic checks, A<->B symmetry, and dual-channel context attribution."""
+    out: list[Claim] = []
+    notes: list[str] = []
+    for claim in claims:
+        if claim.origin != "model" or claim.id not in scores:
+            out.append(claim)
+            continue
+        entry = scores[claim.id]
+        p_audio = float(entry.get("p_audio", 0.5))
+        checks = list(claim.checks)
+        basis = claim.basis
+        p_text = entry.get("p_text_only")
+        if p_text is not None and basis != "context":
+            pt = float(p_text)
+            if p_audio < support_threshold and (pt - p_audio) >= context_margin:
+                basis = "context"
+                checks.append(
+                    Check(
+                        CONTEXT_CHECK,
+                        "fail",
+                        f"context-only support (audio={p_audio:.2f}, text={pt:.2f})",
+                    )
+                )
+                notes.append(f"{claim.id}: basis downgraded to context (audio={p_audio:.2f}, text={pt:.2f})")
+            else:
+                checks.append(
+                    Check(
+                        CONTEXT_CHECK,
+                        "pass",
+                        f"audio support retained (audio={p_audio:.2f}, text={pt:.2f})",
+                    )
+                )
+        p_swap = entry.get("p_swap")
+        sym_ok = True
+        sym_detail = ""
+        if p_swap is not None:
+            ps = float(p_swap)
+            delta = abs(p_audio - ps)
+            sym_ok = delta <= symmetry_tol
+            sym_detail = f", swap={ps:.2f}, |delta|={delta:.2f}"
+        passed = p_audio >= support_threshold and sym_ok
+        checks.append(
+            Check(
+                ATOMIC_CHECK,
+                "pass" if passed else "fail",
+                f"decision-1 p_audio={p_audio:.2f}{sym_detail}",
+            )
+        )
+        conf = (
+            "high" if (passed and p_audio >= 0.78) else ("medium" if (passed and p_audio >= 0.50) else "low")
+        )
+        chk_tuple = tuple(checks)
+        out.append(
+            replace(
+                claim,
+                basis=basis,
+                confidence=conf,
+                checks=chk_tuple,
+                status=derive_status(claim.loci, chk_tuple),
+            )
+        )
+    return tuple(out), tuple(notes)
+
+
+def evaluate_multi_anchor_mushra(
+    span_scores: Sequence[Mapping[str, Mapping[str, float]]],
+) -> tuple[bool, float, str]:
+    """Statistical multi-anchor MUSHRA screen across independent spans (exact permutation null rate)."""
+    if not span_scores:
+        return False, 1.0, "no MUSHRA anchor spans evaluated"
+    p_null = 1.0
+    span_ok = 0
+    details: list[str] = []
+    for idx, scores in enumerate(span_scores):
+        k = len(scores)
+        if k < 4 or "ref" not in scores or "hp_1800" not in scores:
+            return False, 1.0, f"span {idx}: incomplete anchor set (k={k})"
+        fids = {name: float(vals.get("fidelity", 0.0)) for name, vals in scores.items()}
+        ref_fid = fids["ref"]
+        hp_fid = fids["hp_1800"]
+        ref_top = all(ref_fid > val for name, val in fids.items() if name != "ref")
+        hp_bot = all(hp_fid < val for name, val in fids.items() if name != "hp_1800")
+        p_null *= 1.0 / (k * (k - 1))
+        ok = ref_top and hp_bot
+        if ok:
+            span_ok += 1
+        details.append(f"s{idx}:ref={ref_fid:.2f}/hp={hp_fid:.2f}/{'ok' if ok else 'fail'}")
+    passed = span_ok == len(span_scores)
+    return (
+        passed,
+        round(p_null, 6),
+        f"multi-anchor MUSHRA {span_ok}/{len(span_scores)} (p_null={p_null:.4f}; {'; '.join(details)})",
+    )
 
 
 def stl_robustness(

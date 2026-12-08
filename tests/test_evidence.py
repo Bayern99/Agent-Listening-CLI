@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import math
 from itertools import product
 
 import pytest
@@ -1358,3 +1359,193 @@ def test_adversarial_time_scale_locus_mapping(offset_s, orig_dur, rate, frac_s, 
     assert loc.start == pytest.approx(offset_s + s * rate, abs=1e-9)
     assert loc.end == pytest.approx(offset_s + e * rate, abs=1e-9)
     assert offset_s - 1e-9 <= loc.start <= loc.end <= offset_s + orig_dur + 1e-9
+
+
+def test_fuse_log_odds_exact_and_clamped():
+    # Neutral prior (logit=0) + p=0.5 -> 0.5
+    assert evidence.fuse_log_odds(0.0, 0.5) == pytest.approx(0.5, abs=1e-9)
+    # Positive DSP logit + positive Decision-1 probability boosts posterior
+    p_hi = evidence.fuse_log_odds(1.0, 0.8, weight=1.0)
+    assert p_hi == pytest.approx(1.0 / (1.0 + math.exp(-(1.0 + math.log(0.8 / 0.2)))), abs=1e-9)
+    # Weight scales the decision log-odds contribution
+    p_w2 = evidence.fuse_log_odds(0.0, 0.75, weight=2.0)
+    assert p_w2 == pytest.approx(1.0 / (1.0 + math.exp(-2.0 * math.log(3.0))), abs=1e-9)
+    # Clamping prevents overflow/NaN at extremes 0.0 and 1.0, and guards non-finite inputs
+    assert 0.0 < evidence.fuse_log_odds(-50.0, 0.0) < 1e-6
+    assert 1.0 - 1e-6 < evidence.fuse_log_odds(50.0, 1.0) < 1.0
+    assert evidence.fuse_log_odds(0.0, float("nan")) == pytest.approx(0.5, abs=1e-9)
+    assert evidence.fuse_log_odds(float("nan"), 0.5) == pytest.approx(0.5, abs=1e-9)
+
+
+def test_conformal_select_thresholds_and_ties():
+    assert evidence.conformal_select({}, default="unclear") == ("unclear", 0.0, 0.0, False)
+    # Accepted when both confidence and margin meet thresholds
+    assert evidence.conformal_select({"A": 0.65, "B": 0.20, "C": 0.15}) == ("A", 0.65, 0.45, True)
+    # Boundary exact equality passes
+    assert evidence.conformal_select({"A": 0.58, "B": 0.38}, min_confidence=0.58, min_margin=0.20) == (
+        "A",
+        0.58,
+        0.2,
+        True,
+    )
+    # Below confidence threshold abstains
+    assert evidence.conformal_select({"A": 0.57, "B": 0.20}, min_confidence=0.58, min_margin=0.20) == (
+        "unclear",
+        0.57,
+        0.37,
+        False,
+    )
+    # Below margin threshold abstains
+    assert evidence.conformal_select({"A": 0.60, "B": 0.41}, min_confidence=0.58, min_margin=0.20) == (
+        "unclear",
+        0.6,
+        0.19,
+        False,
+    )
+    # Single option has second_prob=0.0 so margin == top_prob
+    assert evidence.conformal_select({"only": 0.70}, min_confidence=0.58, min_margin=0.20) == (
+        "only",
+        0.7,
+        0.7,
+        True,
+    )
+
+
+def test_apply_atomic_checks_support_symmetry_and_context_attribution():
+    c_ok = evidence.make_claim(
+        id="c0",
+        origin="model",
+        text="bright upper line",
+        aspect="timbre",
+        scale="phrase",
+        loci=[Locus("A", 0.0, 2.0)],
+        relation=None,
+        basis="audio",
+        confidence="low",
+    )
+    c_ctx = evidence.make_claim(
+        id="c1",
+        origin="model",
+        text="detuned bass",
+        aspect="tuning",
+        scale="work",
+        loci=[Locus("A", 0.0, 2.0)],
+        relation="differs",
+        basis="audio+context",
+        confidence="high",
+    )
+    c_asym = evidence.make_claim(
+        id="c2",
+        origin="model",
+        text="louder ending",
+        aspect="dynamics",
+        scale="event",
+        loci=[Locus("A", 1.0, 2.0)],
+        relation="differs",
+        basis="audio",
+        confidence="high",
+    )
+    c_meas = evidence.make_claim(
+        id="m0",
+        origin="measurement",
+        text="measured rms",
+        aspect="dynamics",
+        scale="work",
+        loci=[Locus("A", 0.0, 2.0)],
+        relation=None,
+        basis="audio",
+        confidence="high",
+    )
+    c_unscored = evidence.make_claim(
+        id="c3",
+        origin="model",
+        text="unscored",
+        aspect="form",
+        scale="work",
+        loci=[Locus("A", 0.0, 2.0)],
+        relation=None,
+        basis="audio",
+        confidence="medium",
+    )
+    out, notes = evidence.apply_atomic_checks(
+        [c_ok, c_ctx, c_asym, c_meas, c_unscored],
+        {
+            "c0": {"p_audio": 0.85, "p_text_only": 0.20},
+            "c1": {"p_audio": 0.20, "p_text_only": 0.90},
+            "c2": {"p_audio": 0.65, "p_swap": 0.15},
+            "m0": {"p_audio": 0.01},
+        },
+        support_threshold=0.35,
+        symmetry_tol=0.25,
+        context_margin=0.20,
+    )
+    # c0 supported -> high confidence, basis retained, context check pass + atomic pass
+    assert out[0].basis == "audio"
+    assert out[0].confidence == "high"
+    assert any(c.name == evidence.CONTEXT_CHECK and c.result == "pass" for c in out[0].checks)
+    assert any(c.name == evidence.ATOMIC_CHECK and c.result == "pass" for c in out[0].checks)
+    # c1 unsupported by audio but strongly supported by text -> basis downgraded to "context"
+    assert out[1].basis == "context"
+    assert out[1].confidence == "low"
+    assert any(c.name == evidence.CONTEXT_CHECK and c.result == "fail" for c in out[1].checks)
+    assert any(c.name == evidence.ATOMIC_CHECK and c.result == "fail" for c in out[1].checks)
+    assert len(notes) == 1 and "c1" in notes[0]
+    # c2 fails A<->B continuous symmetry (|0.65 - 0.15| = 0.50 > 0.25) -> atomic fail, low conf
+    assert out[2].confidence == "low"
+    assert any(
+        c.name == evidence.ATOMIC_CHECK and c.result == "fail" and "swap=" in c.detail for c in out[2].checks
+    )
+    # Measurement and unscored claims untouched
+    assert out[3] == c_meas
+    assert out[4] == c_unscored
+    # Medium confidence band (0.50 <= p < 0.78)
+    out_med, _ = evidence.apply_atomic_checks([c_ok], {"c0": {"p_audio": 0.60, "p_swap": 0.55}})
+    assert out_med[0].confidence == "medium"
+    assert out_med[0].checks[-1].result == "pass"
+    # Claim already marked basis="context" must not receive a misleading "audio support retained" check
+    c_already_ctx = evidence.make_claim(
+        id="c4",
+        origin="model",
+        text="composer note only",
+        aspect="other",
+        scale="work",
+        loci=[Locus("A", 0.0, 2.0)],
+        relation=None,
+        basis="context",
+        confidence="low",
+    )
+    out_ctx, notes_ctx = evidence.apply_atomic_checks(
+        [c_already_ctx], {"c4": {"p_audio": 0.10, "p_text_only": 0.95}}
+    )
+    assert out_ctx[0].basis == "context"
+    assert notes_ctx == ()
+    assert not any(ch.name == evidence.CONTEXT_CHECK for ch in out_ctx[0].checks)
+
+
+def test_evaluate_multi_anchor_mushra_pass_fail_and_null_rate():
+    # Empty spans fail with p_null=1.0
+    ok0, p0, d0 = evidence.evaluate_multi_anchor_mushra([])
+    assert not ok0 and p0 == 1.0 and "no MUSHRA" in d0
+    # Incomplete anchor set (<4 or missing ref/hp_1800) fails
+    ok_inc, p_inc, _ = evidence.evaluate_multi_anchor_mushra(
+        [{"ref": {"fidelity": 3.0}, "lp_700": {"fidelity": 2.0}}]
+    )
+    assert not ok_inc and p_inc == 1.0
+    # 2 spans x 5 anchors passing -> exact permutation null rate = (1/20)^2 = 0.0025 < 0.004
+    good_span = {
+        "ref": {"fidelity": 3.2, "muffled": 0.15},
+        "lp_3500": {"fidelity": 2.9, "muffled": 0.25},
+        "lp_1200": {"fidelity": 2.6, "muffled": 0.35},
+        "lp_700": {"fidelity": 2.3, "muffled": 0.45},
+        "hp_1800": {"fidelity": 1.8, "muffled": 0.30},
+    }
+    ok_pass, p_pass, d_pass = evidence.evaluate_multi_anchor_mushra([good_span, good_span])
+    assert ok_pass is True
+    assert p_pass == pytest.approx(0.0025, abs=1e-6)
+    assert "2/2" in d_pass
+    # One failing span (ref not top) fails the whole screen
+    bad_span = {**good_span, "lp_3500": {"fidelity": 3.5, "muffled": 0.2}}
+    ok_fail, p_fail, d_fail = evidence.evaluate_multi_anchor_mushra([good_span, bad_span])
+    assert ok_fail is False
+    assert p_fail == pytest.approx(0.0025, abs=1e-6)
+    assert "1/2" in d_fail

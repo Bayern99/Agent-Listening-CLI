@@ -41,7 +41,7 @@ CALLER = {
     "thinking_level": "high",
     "system": "You decide the next revision of a piece from its source. You cannot hear the audio yourself.",
 }
-TOOLS = {"agent_listening": "2.0.0", "provider_cli_series": "0.4", "listening_model": "gemini-4-hydrogen"}
+TOOLS = {"agent_listening": "2.1.0", "provider_cli_series": "0.4", "listening_model": "gemini-4-hydrogen"}
 PRIMARY = {
     "metric": "defect_correct",
     "condition": "source+listening",

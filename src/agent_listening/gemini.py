@@ -1,17 +1,26 @@
-"""The only gemini-api subprocess adapter. Stdlib only; no internal imports."""
+"""Provider adapter: gemini-api subprocess (Tier 2) and /v1beta/decisions REST (Tier 1).
+
+Stdlib only; no internal imports.
+"""
 
 from __future__ import annotations
 
+import base64
 import contextlib
 import json
+import os
 import re
 import subprocess
 import time
+import urllib.error
+import urllib.request
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
 SUPPORTED_SERIES = "0.4"
+DECISIONS_MODEL = "gemini-decision-1"
+DECISIONS_URL = "https://generativelanguage.googleapis.com/v1beta/decisions"
 
 _VERSION_RE = re.compile(r"(\d+\.\d+\.\d+)")
 _FILE_URI_RE = re.compile(r"files/\S+")
@@ -20,9 +29,22 @@ _RETRY_AFTER_RE = re.compile(r"retry in ((?:\d+(?:\.\d+)?[hms])+)", re.IGNORECAS
 _DURATION_PART_RE = re.compile(r"(\d+(?:\.\d+)?)([hms])", re.IGNORECASE)
 
 _RETRYABLE_ERRORS = ("rate_limit_error", "server_error", "connection_error")
+_RETRYABLE_HTTP_CODES = (429, 500, 502, 503, 504)
 _MAX_ATTEMPTS = 3
 _RETRY_BACKOFF_S = (15.0, 45.0)
+_DECISION_BACKOFF_S = (0.5, 1.5)
 _RETRY_AFTER_CAP_S = 90.0
+_AUDIO_MIMES: tuple[tuple[str, str], ...] = (
+    (".mp3", "audio/mp3"),
+    (".ogg", "audio/ogg"),
+    (".oga", "audio/ogg"),
+    (".opus", "audio/opus"),
+    (".flac", "audio/flac"),
+    (".wav", "audio/wav"),
+    (".m4a", "audio/m4a"),
+    (".aif", "audio/aiff"),
+    (".aiff", "audio/aiff"),
+)
 
 
 class ProviderError(Exception):
@@ -285,3 +307,157 @@ def listen(
     finally:
         for file_uri in uploads:
             _delete(executable, file_uri)
+
+
+@dataclass(frozen=True)
+class DecisionReply:
+    answers: Mapping[str, Mapping[str, object]]
+    usage: dict[str, int]
+    latency_s: float
+    model: str
+    attempts: int
+
+
+def decisions_api_key(executable: str = "gemini-api") -> str | None:
+    """Return API key for /v1beta/decisions, or None when disabled or unavailable."""
+    if os.environ.get("AGENT_LISTENING_DISABLE_DECISIONS") == "1":
+        return None
+    if Path(executable).name not in ("gemini-api", "gemini-api.exe") and not os.environ.get(
+        "AGENT_LISTENING_DECISIONS_URL"
+    ):
+        return None
+    key = (os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY") or "").strip()
+    return key or None
+
+
+def decisions_available(executable: str = "gemini-api") -> bool:
+    return decisions_api_key(executable) is not None
+
+
+def _audio_mime_type(path: Path) -> str:
+    suffix = path.suffix.lower()
+    for ext, mime in _AUDIO_MIMES:
+        if suffix == ext:
+            return mime
+    return "audio/flac"
+
+
+def _encode_decision_blocks(blocks: Sequence[Mapping[str, object]]) -> list[dict[str, object]]:
+    out: list[dict[str, object]] = []
+    for block in blocks:
+        btype = block.get("type")
+        if btype == "audio_path":
+            raw_path = block.get("path")
+            if not isinstance(raw_path, (str, Path)):
+                raise ProviderError("DECISIONS_BAD_INPUT", "audio_path block missing path", 1)
+            p = Path(raw_path)
+            mime = str(block.get("mime_type") or _audio_mime_type(p))
+            encoded = base64.b64encode(p.read_bytes()).decode("ascii")
+            out.append({"type": "audio", "data": encoded, "mime_type": mime})
+        else:
+            out.append(dict(block))
+    return out
+
+
+def decide(
+    *,
+    input_blocks: Sequence[Mapping[str, object]],
+    questions: Mapping[str, Mapping[str, object]],
+    model: str = DECISIONS_MODEL,
+    api_key: str | None = None,
+    url: str | None = None,
+    timeout_s: float = 30.0,
+    sleep: Callable[[float], object] = time.sleep,
+) -> DecisionReply:
+    """Single-pass calibrated Decisions API call over /v1beta/decisions (0 output tokens)."""
+    key = (api_key or os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY") or "").strip()
+    if not key:
+        raise ProviderError("PROVIDER_AUTH", "GEMINI_API_KEY is not configured for Decisions API", 3)
+    if not questions:
+        raise ProviderError("DECISIONS_BAD_INPUT", "questions must be non-empty", 1)
+    endpoint = url or os.environ.get("AGENT_LISTENING_DECISIONS_URL") or DECISIONS_URL
+    encoded_blocks = _encode_decision_blocks(input_blocks)
+    payload = json.dumps(
+        {
+            "model": model,
+            "input": encoded_blocks,
+            "questions": {k: dict(v) for k, v in questions.items()},
+        },
+        ensure_ascii=False,
+    ).encode("utf-8")
+    req = urllib.request.Request(
+        endpoint,
+        data=payload,
+        headers={"x-goog-api-key": key, "Content-Type": "application/json"},
+        method="POST",
+    )
+    started = time.monotonic()
+    attempts = 0
+    while True:
+        attempts += 1
+        try:
+            with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+                raw_text = resp.read().decode("utf-8")
+            break
+        except urllib.error.HTTPError as exc:
+            err_body = ""
+            with contextlib.suppress(Exception):
+                err_body = exc.read().decode("utf-8", errors="replace")
+            if exc.code in _RETRYABLE_HTTP_CODES and attempts < _MAX_ATTEMPTS:
+                sleep(_DECISION_BACKOFF_S[min(attempts - 1, len(_DECISION_BACKOFF_S) - 1)])
+                continue
+            code = "PROVIDER_AUTH" if exc.code in (401, 403) else "DECISIONS_HTTP_ERROR"
+            raise ProviderError(
+                code, f"HTTP {exc.code}: {err_body[:300]}", 3 if code == "PROVIDER_AUTH" else 1
+            ) from exc
+        except (urllib.error.URLError, TimeoutError, OSError) as exc:
+            if attempts < _MAX_ATTEMPTS:
+                sleep(_DECISION_BACKOFF_S[min(attempts - 1, len(_DECISION_BACKOFF_S) - 1)])
+                continue
+            raise ProviderError("DECISIONS_CONNECTION_ERROR", str(exc), 1) from exc
+    latency_s = time.monotonic() - started
+    try:
+        body = json.loads(raw_text)
+    except json.JSONDecodeError as exc:
+        raise ProviderError(
+            "DECISIONS_BAD_OUTPUT", f"non-JSON decisions response: {raw_text[:200]!r}", 1
+        ) from exc
+    if not isinstance(body, dict) or not isinstance(body.get("answers"), dict):
+        raise ProviderError("DECISIONS_BAD_OUTPUT", "decisions response missing answers map", 1)
+    answers: dict[str, Mapping[str, object]] = {
+        str(k): v for k, v in body["answers"].items() if isinstance(v, Mapping)
+    }
+    usage = _map_usage(body.get("usage"))
+    usage["output_tokens"] = 0
+    usage["thought_tokens"] = 0
+    return DecisionReply(
+        answers=answers,
+        usage=usage,
+        latency_s=latency_s,
+        model=model,
+        attempts=attempts,
+    )
+
+
+def decide_optional(
+    *,
+    executable: str = "gemini-api",
+    input_blocks: Sequence[Mapping[str, object]],
+    questions: Mapping[str, Mapping[str, object]],
+    model: str = DECISIONS_MODEL,
+    timeout_s: float = 30.0,
+) -> DecisionReply | None:
+    """Gracefully return None when Decisions API key is absent or request fails."""
+    key = decisions_api_key(executable)
+    if key is None:
+        return None
+    try:
+        return decide(
+            input_blocks=input_blocks,
+            questions=questions,
+            model=model,
+            api_key=key,
+            timeout_s=timeout_s,
+        )
+    except (ProviderError, OSError):
+        return None

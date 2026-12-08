@@ -302,3 +302,87 @@ def test_listen_auth_error_never_retried(tmp_path, fake, monkeypatch):
     gens = [e for e in read_log(fake) if e["argv"][:1] == ["generate"]]
     assert len(gens) == 1
     assert slept == []
+
+
+def test_decisions_graceful_fallback_without_key(monkeypatch):
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    monkeypatch.delenv("GOOGLE_API_KEY", raising=False)
+    monkeypatch.delenv("AGENT_LISTENING_DECISIONS_URL", raising=False)
+    assert gemini.decisions_available() is False
+    assert (
+        gemini.decide_optional(
+            input_blocks=[{"type": "text", "text": "hello"}],
+            questions={"q": {"type": "noul", "instructions": "is it?"}},
+        )
+        is None
+    )
+    # Non-default executable without override URL never calls live network even if key is set,
+    # whereas an absolute path to the real gemini-api binary remains enabled.
+    monkeypatch.setenv("GEMINI_API_KEY", "test-key")
+    assert gemini.decisions_available(executable="/path/to/fake_gemini_api.py") is False
+    assert gemini.decisions_available(executable="/opt/homebrew/bin/gemini-api") is True
+
+
+def test_decisions_rest_client_and_retries(tmp_path, monkeypatch):
+    import http.server
+    import threading
+
+    received = []
+    state = {"calls": 0}
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length", "0"))
+            body = json.loads(self.rfile.read(length).decode("utf-8"))
+            received.append((self.headers.get("x-goog-api-key"), body))
+            state["calls"] += 1
+            if state["calls"] == 1:
+                self.send_response(429)
+                self.end_headers()
+                self.wfile.write(b'{"error":"rate limit"}')
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            resp = {
+                "answers": {"q1": {"type": "noul", "noul": 0.88, "confidence": 0.88}},
+                "usage": {
+                    "total_input_tokens": 120,
+                    "input_tokens_by_modality": [{"modality": "audio", "tokens": 60}],
+                    "total_output_tokens": 0,
+                },
+            }
+            self.wfile.write(json.dumps(resp).encode("utf-8"))
+
+        def log_message(self, format, *args):
+            pass
+
+    server = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        url = f"http://127.0.0.1:{server.server_address[1]}/v1beta/decisions"
+        wav = _audio(tmp_path)
+        slept = []
+        reply = gemini.decide(
+            input_blocks=[{"type": "audio_path", "path": wav}, {"type": "text", "text": "\nClip A"}],
+            questions={"q1": {"type": "noul", "instructions": "silent?"}},
+            api_key="secret-test-key",
+            url=url,
+            sleep=slept.append,
+        )
+        assert reply.attempts == 2
+        assert slept == [0.5]
+        assert reply.answers["q1"]["noul"] == 0.88
+        assert reply.usage == {
+            "input_tokens": 120,
+            "audio_tokens": 60,
+            "output_tokens": 0,
+            "thought_tokens": 0,
+        }
+        assert received[-1][0] == "secret-test-key"
+        assert received[-1][1]["input"][0]["type"] == "audio"
+        assert received[-1][1]["input"][0]["mime_type"] == "audio/wav"
+    finally:
+        server.shutdown()
+        server.server_close()
