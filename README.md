@@ -51,7 +51,7 @@ Set up `agent-listening` in this workspace and verify it works end to end. Execu
 2. Check provider tools and credentials.
    - Run `agent-listening doctor`.
    - If `gemini-api` is missing or unsupported, install `gemini-api` 0.4.x (`curl -fsSL https://raw.githubusercontent.com/google-gemini/gemini-api-cli/main/scripts/install.sh | bash`) and re-run `agent-listening doctor`.
-   - Check Tier 1 readiness without printing any secret: `test -n "${GEMINI_API_KEY:-}" && echo "tier1=enabled" || echo "tier1=fallback"`. `doctor` checks Tier 2 (`gemini-api` keyring or `GEMINI_API_KEY`); setting `GEMINI_API_KEY` additionally activates Tier 1 (`gemini-decision-1` atomic verification and conformal selection).
+   - Check Tier 1 readiness without printing any secret: `test -n "${GEMINI_API_KEY:-}" && echo "tier1=enabled" || echo "tier1=fallback"`. `doctor` checks Tier 2 (`gemini-api` keyring or `GEMINI_API_KEY`); setting `GEMINI_API_KEY` also activates Tier 1 (`gemini-decision-1` atomic verification and conformal selection).
    - Done when: `agent-listening doctor` exits 0 with `"supported": true` and `"credential": "configured"`. If credentials are missing, stop and ask the user to run `gemini-api auth login` (and optionally export `GEMINI_API_KEY`) instead of writing keys into the repository.
 
 3. Run an offline end-to-end smoke check (zero API calls).
