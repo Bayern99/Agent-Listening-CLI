@@ -57,7 +57,7 @@ def test_version():
     env, _ = _env(Path.cwd())
     proc = _run(["--version"], env)
     assert proc.returncode == 0
-    assert proc.stdout.strip() == "agent-listening 2.1.0"
+    assert proc.stdout.strip() == "agent-listening 2.2.0"
 
 
 def test_hear_emits_valid_evidence(tmp_path):

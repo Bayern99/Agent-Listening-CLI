@@ -2,7 +2,7 @@
 
 English | [中文](README.zh-CN.md)
 
-Agent Listening produces time-located, deterministically checked audio evidence for composing agents. It pairs a `numpy` and `soundfile` signal verifier with calibrated `gemini-decision-1` verification and [`gemini-api`](https://github.com/google-gemini/gemini-api-cli) probes.
+Agent Listening produces time-located, deterministically checked audio evidence for composing agents. It pairs a `numpy` and `soundfile` signal verifier with an optional local Tier 0.5 neural-symbolic sidecar, calibrated `gemini-decision-1` verification, and [`gemini-api`](https://github.com/google-gemini/gemini-api-cli) or OpenAI-compatible local endpoints.
 
 Schema contract: [`src/agent_listening/evidence-1.schema.json`](src/agent_listening/evidence-1.schema.json).
 
@@ -10,23 +10,22 @@ Schema contract: [`src/agent_listening/evidence-1.schema.json`](src/agent_listen
 
 The `gemini-api` CLI sends audio through a roughly 16 Kbps mono channel at 32 tokens per second. Calling it directly misses stereo differences, narrowband resonance, subtle timing and pitch edits, phase-only re-renders, clip order flips, and confirmation bias from leaked goals.
 
-Agent Listening runs three tiers around the raw audio. Tier 0 runs local pure-NumPy signal analysis on the lossless PCM and stops at zero model calls when audio is identical, near-null, phase-only, or acoustically decidable. Tier 1 calls `gemini-decision-1` over `/v1beta/decisions` with standard-library `urllib.request` to select high-confidence closed answers, verify model claims on bounded excerpts, test order symmetry, separate text-only context claims, and run five-anchor MUSHRA checks. Tier 2 calls `gemini-4-hydrogen` at `thinking="low"` over anti-aliased 16 kHz mono MP3 clips for open musical descriptions and relational reasoning.
+Agent Listening runs a selective cascade around the raw audio: Tier 0 local pure-NumPy signal analysis on lossless PCM (stopping at zero model calls when identical, near-null, phase-only, or acoustically decidable), optional Tier 0.5 local neural-symbolic sidecar (`--sidecar`) with Conformal Risk Control (CRC), Tier 1 calibrated `gemini-decision-1` selection and claim verification, and Tier 2 `gemini-4-hydrogen` or OpenAI-compatible local probes (`--endpoint`) for open musical description and relational reasoning.
 
-| Failure mode | Raw `gemini-api` CLI | `agent-listening` 2.1.0 |
+| Failure mode | Raw `gemini-api` CLI | `agent-listening` 2.2.0 |
 | --- | --- | --- |
 | Single-voice edit diagnosis (`change/H`, n=23) | ~13% (mono codec drops stereo, resonance, timing, pitch) | 100.0% (23/23), `d'=+3.50`, 0 FP |
 | Identical, `-100 dBFS`, phase-only, or misleading context | Pays latency and tokens, emits false `differs` claims | 0 calls, 0 FP, $0.00 (PCM and ERB/JND gate) |
 | Clip order flip (`change/CB`) | 0/10 (0%) consistent | 19/19 (100%) (symmetric DSP and `--counterbalance`) |
-| Multiple-choice perception (`choice/H`, n=27) | 18/27 (66.7%) in 2.0.0 | 23/27 (85.2%), 12/12 threshold criteria pass, 3/3 (100%) conformal-selective |
+| 100-slot Holdout (`choice/H` n=45, incl. 18 MUSE) | Cloud baseline: 37/45 (82.2%), MUSE 13/18 (72.2%), $0.863 | Local `$0` sidecar (0 LLM): 36/45 (80.0%), MUSE 17/18 (94.4%), **13/13 pass** in 36.8 s cold; Hybrid CRC: **40/45 (88.9%)**, MUSE 17/18, $0.215 in **10.3 s** |
 | Goal-blind review (`review`) | Brief leaks confirmation bias (1.0: 2/5 hit, 2/5 FP) | 5/5 hit, 0/5 FP, 13.1 s median (API-enforced goal-blind and STL) |
 | Calibrated decision gain (`eval/decide.py`, hidden, n=15) | Source only: 0/15 | `source+measurement` 15/15, `source+listening` 15/15, 0 FP, 29.8 s median |
-| Holdout speed and cost (`ask` / `investigate` / `hear` / `compare`) | 39.8 s / 80.5 s / 65.2 s / 0.46 s ($1.398 in 2.0.0) | 12.9 s / 13.4 s / 18.8 s / 0.51 s ($0.708, 3.6x fewer output and thought tokens) |
 | Blind calibration (`compare --mushra`) | 50% random pass rate | `p_null = 0.0025` (200x lower, 2-span by 5-anchor screen) |
 | Auditable contract | Unstructured prose | `evidence-1.schema.json`, `sha256` and `pcm_sha256`, `check` |
 
 ## Install
 
-Agent Listening requires Python 3.11 or newer, `gemini-api` 0.4.x on `PATH`, and a Gemini API key. Run `gemini-api auth login` for Tier 2, and set `GEMINI_API_KEY` to enable Tier 1 `gemini-decision-1` checks. When `GEMINI_API_KEY` is unset, Tier 1 falls back cleanly to Tier 0 and Tier 2.
+Agent Listening requires Python 3.11 or newer. Cloud mode uses `gemini-api` 0.4.x (`gemini-api auth login` for Tier 2, optional `GEMINI_API_KEY` for Tier 1). Local and hybrid modes work with `--preset local|hybrid` plus `--sidecar URL` (decoupled Tier 0.5 server in `sidecar/`) and/or `--endpoint URL` (OpenAI-compatible multimodal server).
 
 ```bash
 uv tool install git+https://github.com/Bayern99/Agent-Listening-CLI
@@ -51,7 +50,7 @@ Set up `agent-listening` in this workspace and verify it works end to end. Execu
 2. Check provider tools and credentials.
    - Run `agent-listening doctor`.
    - If `gemini-api` is missing or unsupported, install `gemini-api` 0.4.x (`curl -fsSL https://raw.githubusercontent.com/google-gemini/gemini-api-cli/main/scripts/install.sh | bash`) and re-run `agent-listening doctor`.
-   - Check Tier 1 readiness without printing any secret: `test -n "${GEMINI_API_KEY:-}" && echo "tier1=enabled" || echo "tier1=fallback"`. `doctor` checks Tier 2 (`gemini-api` keyring or `GEMINI_API_KEY`); setting `GEMINI_API_KEY` also activates Tier 1 (`gemini-decision-1` atomic verification and conformal selection).
+   - Check Tier 1 readiness without printing any secret: `test -n "${GEMINI_API_KEY:-}" && echo "tier1=enabled" || echo "tier1=fallback"`. `doctor` checks Tier 2; setting `GEMINI_API_KEY` also activates Tier 1.
    - Done when: `agent-listening doctor` exits 0 with `"supported": true` and `"credential": "configured"`. If credentials are missing, stop and ask the user to run `gemini-api auth login` (and optionally export `GEMINI_API_KEY`) instead of writing keys into the repository.
 
 3. Run an offline end-to-end smoke check (zero API calls).
@@ -66,9 +65,6 @@ Set up `agent-listening` in this workspace and verify it works end to end. Execu
 
 4. Operating rules for future audio tasks.
    - Read `.agents/skills/agent-listening/SKILL.md` whenever you need to hear a render, ask about a passage, compare two versions, inspect a time span, or review audio against a brief. Use `agent-listening <cmd> --help` for flags.
-   - Keep original audio files read-only and save evidence with `--out FILE.json`.
-   - Listen blind first; pass `--context FILE` only after a blind pass. Keep `brief.json` strictly to human-stated goals and protections.
-   - Act on `consistent` claims, inspect `unchecked` claims, and discard `contradicted` or `ungrounded` claims.
    - Report the installed version, `doctor` status, whether `GEMINI_API_KEY` is active for Tier 1, and the smoke check results.
 ````
 
@@ -76,7 +72,7 @@ Set up `agent-listening` in this workspace and verify it works end to end. Execu
 
 ```bash
 agent-listening hear render.wav --out hear.json
-agent-listening ask render.wav "Which voice carries the melody? A. upper B. middle C. lower"
+agent-listening ask render.wav "Which voice carries the melody? A. upper B. middle C. lower" [--preset cloud|local|hybrid|max] [--sidecar URL] [--endpoint URL]
 agent-listening compare before.wav after.wav [--probe-mode auto|always|never] [--counterbalance] [--mushra] [--stem NAME=A:B]
 agent-listening investigate render.wav --focus 1:02-1:10 --question "Is the low voice attack clipped?"
 agent-listening review render.wav --brief brief.json [--before previous.wav]

@@ -44,6 +44,35 @@ def _parser() -> argparse.ArgumentParser:
         p.add_argument("--dry-run", action="store_true", help="identity, transport and measurements only")
         p.add_argument("--cache-dir", default=None, help="transport cache dir (env AGENT_LISTENING_CACHE)")
         p.add_argument("--gemini-api", dest="gemini_api", default=None, help="provider executable")
+        p.add_argument(
+            "--preset",
+            default=None,
+            choices=("cloud", "local", "hybrid", "max"),
+            help="execution preset: cloud (default), local, hybrid, or max (env AGENT_LISTENING_PRESET)",
+        )
+        p.add_argument(
+            "--endpoint",
+            default=None,
+            help="OpenAI-compatible multimodal server base URL (env AGENT_LISTENING_ENDPOINT)",
+        )
+        p.add_argument(
+            "--api-key-env",
+            dest="api_key_env",
+            default=None,
+            help="env var holding optional Bearer token for --endpoint (env AGENT_LISTENING_API_KEY_ENV)",
+        )
+        p.add_argument(
+            "--openai-audio-mode",
+            dest="openai_audio_mode",
+            default=None,
+            choices=("auto", "input_audio", "audio_url"),
+            help="audio payload mode for OpenAI-compatible endpoints (default: auto)",
+        )
+        p.add_argument(
+            "--sidecar",
+            default=None,
+            help="Tier 0.5 neural-symbolic HTTP sidecar base URL (env AGENT_LISTENING_SIDECAR)",
+        )
         p.add_argument("--context", action="append", default=[], help="UTF-8 context file (repeatable)")
         return p
 
@@ -111,7 +140,25 @@ def _parser() -> argparse.ArgumentParser:
     check.add_argument("evidence")
     check.add_argument("--audio", action="append", default=[], help="override input path (in order)")
 
-    sub.add_parser("doctor", help="provider CLI version and credential presence")
+    doc = sub.add_parser("doctor", help="provider CLI version, endpoint health and credential presence")
+    doc.add_argument(
+        "--preset",
+        default=None,
+        choices=("cloud", "local", "hybrid", "max"),
+        help="preset to check readiness for (default: cloud, or local when --endpoint is set)",
+    )
+    doc.add_argument("--endpoint", default=None, help="OpenAI-compatible multimodal server base URL")
+    doc.add_argument(
+        "--api-key-env",
+        dest="api_key_env",
+        default=None,
+        help="env var holding optional Bearer token for --endpoint",
+    )
+    doc.add_argument(
+        "--sidecar",
+        default=None,
+        help="Tier 0.5 neural-symbolic HTTP sidecar base URL (env AGENT_LISTENING_SIDECAR)",
+    )
     return parser
 
 
@@ -123,12 +170,44 @@ def _options(args: argparse.Namespace) -> Any:
     from agent_listening import tasks
 
     cache = args.cache_dir or os.environ.get("AGENT_LISTENING_CACHE") or DEFAULT_CACHE
+    endpoint = getattr(args, "endpoint", None) or os.environ.get("AGENT_LISTENING_ENDPOINT") or None
+    sidecar = getattr(args, "sidecar", None) or os.environ.get("AGENT_LISTENING_SIDECAR") or None
+    preset = (
+        getattr(args, "preset", None)
+        or os.environ.get("AGENT_LISTENING_PRESET")
+        or ("local" if endpoint else "cloud")
+    )
+    api_key_env = getattr(args, "api_key_env", None) or os.environ.get("AGENT_LISTENING_API_KEY_ENV") or None
+    audio_mode = (
+        getattr(args, "openai_audio_mode", None)
+        or os.environ.get("AGENT_LISTENING_OPENAI_AUDIO_MODE")
+        or "auto"
+    )
+    if args.thinking is not None:
+        thinking = args.thinking
+    elif preset == "max":
+        thinking = "medium"
+    else:
+        thinking = tasks.Options.thinking
+
+    if args.model is not None:
+        model = args.model
+    elif endpoint is not None and preset in ("local", "hybrid", "max"):
+        model = ""
+    else:
+        model = tasks.Options.model
+
     return tasks.Options(
-        model=args.model or tasks.Options.model,
-        thinking=args.thinking or tasks.Options.thinking,
+        model=model,
+        thinking=thinking,
         cache_dir=cache,
         dry_run=args.dry_run,
         executable=_exe(args),
+        preset=preset,
+        endpoint=endpoint,
+        api_key_env=api_key_env,
+        openai_audio_mode=audio_mode,
+        sidecar=sidecar,
     )
 
 
@@ -297,20 +376,40 @@ def _run_command(args: argparse.Namespace) -> tuple[Any, int]:
     raise SystemExit(_usage_error(f"unknown command: {args.command}"))
 
 
-def _doctor() -> int:
+def _doctor(args: argparse.Namespace) -> int:
     from agent_listening import tasks
 
     exe = os.environ.get("AGENT_LISTENING_GEMINI_API") or "gemini-api"
-    out = tasks.doctor(exe)
+    endpoint = getattr(args, "endpoint", None) or os.environ.get("AGENT_LISTENING_ENDPOINT") or None
+    sidecar = getattr(args, "sidecar", None) or os.environ.get("AGENT_LISTENING_SIDECAR") or None
+    api_key_env = getattr(args, "api_key_env", None) or os.environ.get("AGENT_LISTENING_API_KEY_ENV") or None
+    preset = (
+        getattr(args, "preset", None)
+        or os.environ.get("AGENT_LISTENING_PRESET")
+        or ("local" if endpoint else "cloud")
+    )
+    out = tasks.doctor(exe, endpoint=endpoint, api_key_env=api_key_env, preset=preset, sidecar=sidecar)
     print(json.dumps(out, indent=2, ensure_ascii=False))
-    ready = out["gemini_api"]["supported"] and out["credential"] == "configured"
-    return 0 if ready else 3
+    cloud_ready = bool(out["gemini_api"]["supported"] and out["credential"] == "configured")
+    ep = out.get("openai_endpoint")
+    ep_ready = isinstance(ep, dict) and bool(ep.get("reachable")) and bool(ep.get("models"))
+    sc = out.get("tier05_sidecar")
+    sc_ready = isinstance(sc, dict) and bool(sc.get("reachable"))
+    if preset == "local":
+        return 0 if (ep_ready or sc_ready) else 3
+    if preset == "hybrid" and endpoint is not None:
+        return 0 if (ep_ready and cloud_ready) else 3
+    if preset == "hybrid" and sidecar is not None:
+        return 0 if (sc_ready and cloud_ready) else 3
+    if endpoint is not None and preset == "max":
+        return 0 if ep_ready else 3
+    return 0 if cloud_ready else 3
 
 
 def main(argv: Sequence[str] | None = None) -> int:
     args = _parser().parse_args(argv)
     if args.command == "doctor":
-        return _doctor()
+        return _doctor(args)
     from agent_listening import audio, evidence, tasks
 
     _validate_out(args)

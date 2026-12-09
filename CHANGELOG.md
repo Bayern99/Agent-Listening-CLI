@@ -1,5 +1,18 @@
 # Changelog
 
+## [2.2.0] - 2026-12-09
+
+Adds multi-preset execution (`--preset cloud|local|hybrid|max`), OpenAI-compatible local/LAN multimodal endpoints (`--endpoint`), an optional decoupled Tier 0.5 neural-symbolic HTTP sidecar (`--sidecar`) with Conformal Risk Control (CRC) routing, and 8–63x end-to-end DSP/CLI/MPS acceleration. Runtime dependencies stay strictly `numpy` and `soundfile`, and `evidence-1.schema.json` remains v1.
+
+- **Presets, OpenAI-compatible endpoints, and Tier 0.5 sidecar client (`cli.py`, `gemini.py`, `tasks.py`)**: Added `--preset {cloud,local,hybrid,max}`, `--endpoint`, `--api-key-env`, `--openai-audio-mode`, and `--sidecar` (plus `doctor` endpoint/sidecar health probes). `tasks._tier05_extract` queries the decoupled HTTP sidecar on lossless PCM and sanitizes `tier05-events` measurements to strictly culture-neutral physical fields before CRC routing. `ask`/`investigate` defer `acoustic_profile` and `ffmpeg` transport until after Tier 0.5 abstention; `hear` overlaps DSP and sidecar extraction.
+- **Pure-NumPy DSP acceleration (`audio.py`)**: Replaced O(N*W) stereo boxcar convolution with exact O(N) prefix-sum (`15.66 s -> 28 ms` on 96 kHz 60 s stereo, `max_abs_diff < 1e-12`), kept persistent `soundfile` handles across chunk loops (eliminating ~1,378 open/close syscalls per long `compare`), and replaced 9 overlapping `sliding_window_view` stereo passes with algebraic `cumsum` statistics.
+- **Decoupled commercial-safe Tier 0.5 sidecar (`sidecar/`)**: Apache-2.0 `Dettato` (20M AMT) + MIT `Beat This!` (DBN-free) + MIT continuous-peak tuning physics with pilot-only CRC calibration (`sidecar/crc_calibration.json`). Fused BN/gamma/PitchMix native FP16 MPS inference (`99.6 ms` per 8 s window at `B=8`, `max_prob_diff = 0.00027` vs FP32), skipped unused `DrumTranscriber`, added task-aware minimal sub-extractor planning, bounded 60 s disk streaming, and single-flight request deduplication.
+- **Executable enforcement (`tests/test_rules.py`, `tests/test_schema.py`)**: Added tests enforcing the `numpy`/`soundfile` runtime dependency allowlist, `pyproject.toml`/`__version__` parity, `SKILL.md` CLI command/flag parity, sidecar comment vocabulary, and Western-theory field bans across `evidence-1.schema.json` and `tier05-events`.
+- **Verified 100-slot Holdout results (incl. 18 MUSE, locked `eval/thresholds.json`, 111.0 KB wheel)**:
+  - Pure local `$0` Tier 0.5 sidecar (0 LLM): **13/13 criteria pass** in **36.76 s** 100% cold (`change/H` 23/23, `change/CB` 19/19, `choice/H` 36/45 = 80.0%, `MUSE` 17/18 = 94.4%, 0/10 FP; 8.6x faster cold).
+  - Hybrid Tier 0.5 + Cloud CRC (0 local LLM): **13/13 criteria pass** in **10.29 s** (`choice/H` 40/45 = 88.9% at $0.2151 with Decision-1, or 39/45 = 86.7% at $0.1920; 4.0–4.5x cheaper than $0.8629 cloud baseline; 8.8x faster).
+  - Unqueued single-clip cold speedup (`--no-cache`): `world-duduk-ask-family` `10.66 s -> 0.17 s` (62.7x), `world-shakuhachi-hear` `101.45 s -> 2.34 s` (43.3x), `world-pelog-ask-tuning` `9.32 s -> 0.31 s` (29.8x), `aof-cp1-ask-voices` `42.24 s -> 1.91 s` (22.1x).
+
 ## [2.1.0] - 2026-12-07
 
 Upgrades Agent Listening to a three-tier architecture that combines pure-NumPy DSP (Tier 0), calibrated `gemini-decision-1` active perception and atomic verification (Tier 1), and low-thinking `gemini-4-hydrogen` generation (Tier 2). Runtime dependencies stay strictly `numpy` and `soundfile`, and `evidence-1.schema.json` remains unchanged.
@@ -22,6 +35,7 @@ Full architecture release replacing the offline MIR stack (`0.2.0`) and upgradin
 
 Initial local artifact-first CLI (`solo`, `stem`, `full_mix`, Music IR 0.2, JAMS, Essentia, all-in-one, Demucs, Basic Pitch). Removed in 2.0.0.
 
+[2.2.0]: https://github.com/Bayern99/Agent-Listening-CLI/compare/v2.1.0...v2.2.0
 [2.1.0]: https://github.com/Bayern99/Agent-Listening-CLI/compare/v2.0.0...v2.1.0
 [2.0.0]: https://github.com/Bayern99/Agent-Listening-CLI/compare/v0.2.0...v2.0.0
 [0.2.0]: https://github.com/Bayern99/Agent-Listening-CLI/releases/tag/v0.2.0

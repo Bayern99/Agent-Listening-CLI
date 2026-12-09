@@ -4,13 +4,16 @@ from __future__ import annotations
 
 import ast
 import io
+import json
 import re
 import subprocess
 import sys
 import tokenize
+import tomllib
 from pathlib import Path
 
-SRC = Path(__file__).resolve().parent.parent / "src" / "agent_listening"
+ROOT = Path(__file__).resolve().parent.parent
+SRC = ROOT / "src" / "agent_listening"
 
 
 def _modules() -> dict[str, ast.Module]:
@@ -318,3 +321,74 @@ def test_listening_prompt_cannot_receive_goals():
 
     assert "brief" not in inspect.signature(prompts.build).parameters
     assert "brief" not in inspect.signature(prompts._task_text).parameters
+
+
+def _dep_names(specs: list[str]) -> set[str]:
+    out = set()
+    for spec in specs:
+        m = re.match(r"^\s*([A-Za-z0-9_.-]+)", spec)
+        if m:
+            out.add(m.group(1).lower().replace("_", "-"))
+    return out
+
+
+def test_runtime_dependencies_strict_allowlist():
+    cfg = tomllib.loads((ROOT / "pyproject.toml").read_text())
+    deps = _dep_names(cfg["project"]["dependencies"])
+    assert deps == {"numpy", "soundfile"}, f"unexpected runtime deps: {deps}"
+    assert _dep_names(["numpy>=1.26", "torch>=2.0"]) != {"numpy", "soundfile"}
+
+
+def test_version_matches_pyproject():
+    import agent_listening
+
+    cfg = tomllib.loads((ROOT / "pyproject.toml").read_text())
+    assert agent_listening.__version__ == cfg["project"]["version"]
+
+
+def test_sidecar_comment_vocabulary():
+    sidecar = ROOT / "sidecar"
+    if not sidecar.is_dir():
+        return
+    for path in sorted(sidecar.glob("*.py")):
+        hits = _comment_hits(path.read_text())
+        assert not hits, f"sidecar/{path.name} banned comment words: {hits}"
+
+
+def _all_cli_subcommands_and_flags() -> tuple[set[str], set[str]]:
+    import argparse
+
+    from agent_listening import cli
+
+    parser = cli._parser()
+    subcmds: set[str] = set()
+    flags: set[str] = set()
+    for act in parser._actions:
+        flags.update(act.option_strings)
+        if isinstance(act, argparse._SubParsersAction):
+            for name, subp in act.choices.items():
+                subcmds.add(name)
+                for sub_act in subp._actions:
+                    flags.update(sub_act.option_strings)
+    return subcmds, flags
+
+
+def test_skill_cli_flags_and_commands_match_parser():
+    skill = (ROOT / ".agents" / "skills" / "agent-listening" / "SKILL.md").read_text()
+    subcmds, flags = _all_cli_subcommands_and_flags()
+    doc_cmds = set(re.findall(r"`agent-listening\s+([a-z][a-z0-9-]*)", skill))
+    doc_flags = {f for f in re.findall(r"(?<![A-Za-z0-9_-])(--[a-z][a-z0-9-]*)", skill) if f != "--"}
+    assert doc_cmds <= subcmds, f"SKILL.md commands missing from parser: {doc_cmds - subcmds}"
+    assert doc_flags <= flags, f"SKILL.md flags missing from parser: {doc_flags - flags}"
+    assert "--nonexistent-flag" not in flags
+
+
+def test_thresholds_and_crc_config_well_formed():
+    thresholds = json.loads((ROOT / "eval" / "thresholds.json").read_text())
+    assert isinstance(thresholds.get("criteria"), list) and thresholds["criteria"]
+    crc_path = ROOT / "sidecar" / "crc_calibration.json"
+    if crc_path.is_file():
+        crc = json.loads(crc_path.read_text())
+        assert 0.0 < float(crc["crc_alpha"]) < 1.0
+        assert isinstance(crc.get("thresholds"), dict) and crc["thresholds"]
+        assert set(crc["thresholds"]) == set(crc.get("temperatures", {}))

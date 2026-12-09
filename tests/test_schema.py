@@ -140,3 +140,74 @@ def test_schema_rejects_extra_keys():
 
     with pytest.raises(jsonschema.ValidationError):
         jsonschema.validate(blob, _schema())
+
+
+_WESTERN_THEORY_FIELDS = frozenset(
+    {
+        "key",
+        "key_signature",
+        "time_signature",
+        "meter",
+        "bpm",
+        "chord",
+        "chords",
+        "scale_degree",
+        "twelve_tet",
+        "midi",
+        "midi_note",
+    }
+)
+
+
+def _walk_keys(node: object, out: set[str]) -> None:
+    if isinstance(node, dict):
+        for k, v in node.items():
+            out.add(str(k).lower())
+            _walk_keys(v, out)
+    elif isinstance(node, list):
+        for v in node:
+            _walk_keys(v, out)
+
+
+def test_schema_forbids_western_theory_fields():
+    keys: set[str] = set()
+    _walk_keys(_schema(), keys)
+    bad = keys & _WESTERN_THEORY_FIELDS
+    assert not bad, f"Western-theory fields found in schema: {bad}"
+    sample_bad: set[str] = set()
+    _walk_keys({"properties": {"key_signature": {"type": "string"}}}, sample_bad)
+    assert sample_bad & _WESTERN_THEORY_FIELDS
+
+
+def test_tier05_measurement_strips_western_keys(monkeypatch):
+    from agent_listening import gemini, tasks
+
+    monkeypatch.setattr(
+        gemini,
+        "extract_sidecar",
+        lambda **_: {
+            "latency_s": 0.1,
+            "physical": {
+                "engine_version": "tier05-ns-v1.0",
+                "duration_s": 4.0,
+                "key": "C major",
+                "bpm": 120,
+                "chord": "Cmaj7",
+                "time_signature": "4/4",
+                "midi_note": 60,
+            },
+        },
+    )
+    inp = _sample_evidence().inputs[0]
+    opts = tasks.Options(preset="local", sidecar="http://127.0.0.1:8765")
+    meas, _, _ = tasks._tier05_extract(inp, opts, task="ask", question="Q")
+    assert meas is not None and meas.kind == "tier05-events"
+    assert not (set(meas.result) & _WESTERN_THEORY_FIELDS)
+    ev = _sample_evidence()
+    ev = evidence.Evidence(
+        **{
+            **{f: getattr(ev, f) for f in ev.__dataclass_fields__},
+            "measurements": (meas,),
+        }
+    )
+    jsonschema.validate(evidence.to_json(ev), _schema())

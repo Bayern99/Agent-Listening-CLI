@@ -1,0 +1,98 @@
+{
+  "schema": "agent-listening/crc-calibration/v1",
+  "calibration_source": "Agent Listening pilot (13 choice slots) + Benchmark v0.1 GroupKFold CV (ZERO holdout data)",
+  "crc_alpha": 0.1,
+  "temperatures": {
+    "pitch_contour": 1.0,
+    "pulse": 1.0,
+    "tuning_grid": 1.0,
+    "voice_count": 1.0,
+    "register_extreme": 1.0,
+    "articulation": 1.0,
+    "entry_order": 1.0,
+    "texture": 1.0,
+    "motif_return": 1.0
+  },
+  "thresholds": {
+    "pitch_contour": {
+      "min_confidence": 0.65,
+      "min_margin": 0.3
+    },
+    "pulse": {
+      "min_confidence": 0.65,
+      "min_margin": 0.3
+    },
+    "tuning_grid": {
+      "min_confidence": 0.65,
+      "min_margin": 0.3
+    },
+    "voice_count": {
+      "min_confidence": 0.62,
+      "min_margin": 0.25
+    },
+    "register_extreme": {
+      "min_confidence": 0.68,
+      "min_margin": 0.3
+    },
+    "articulation": {
+      "min_confidence": 0.72,
+      "min_margin": 0.35
+    },
+    "entry_order": {
+      "min_confidence": 0.68,
+      "min_margin": 0.3
+    },
+    "texture": {
+      "min_confidence": 0.68,
+      "min_margin": 0.3
+    },
+    "motif_return": {
+      "min_confidence": 0.62,
+      "min_margin": 0.25
+    }
+  },
+  "pilot_family_audit": {
+    "voice_count": {
+      "n": 1,
+      "ok": 1,
+      "min_ok_p": 0.9074,
+      "max_err_p": 0.0
+    },
+    "register_extreme": {
+      "n": 2,
+      "ok": 2,
+      "min_ok_p": 0.891,
+      "max_err_p": 0.0
+    },
+    "articulation": {
+      "n": 1,
+      "ok": 1,
+      "min_ok_p": 0.9031,
+      "max_err_p": 0.0
+    },
+    "abstained_open_organology": {
+      "n": 1,
+      "ok": 0,
+      "min_ok_p": 1.0,
+      "max_err_p": 0.0
+    },
+    "tuning_grid": {
+      "n": 1,
+      "ok": 1,
+      "min_ok_p": 0.9999,
+      "max_err_p": 0.0
+    },
+    "pulse": {
+      "n": 1,
+      "ok": 1,
+      "min_ok_p": 0.9991,
+      "max_err_p": 0.0
+    },
+    "pitch_contour": {
+      "n": 6,
+      "ok": 6,
+      "min_ok_p": 0.5432,
+      "max_err_p": 0.0
+    }
+  }
+}

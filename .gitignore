@@ -57,3 +57,12 @@ mutants/
 .hypothesis/
 .import_linter_cache/
 dist/
+
+# Local research notes and regenerated large benchmark caches
+Research/
+eval/bench_v01/manifest_v01.json
+eval/bench_v01/track_a_mlb_features.json
+eval/bench_v01/results_track_*.json
+eval/bench_v01/final_summary.json
+eval/bench_v01/oracle_ladder_results.json
+eval/bench_v01/crc_calibration_report.json

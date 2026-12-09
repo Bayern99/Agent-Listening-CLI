@@ -1,6 +1,6 @@
 [project]
 name = "agent-listening"
-version = "2.1.0"
+version = "2.2.0"
 description = "Listening-model evidence for composed audio"
 readme = "README.md"
 license = "MIT"

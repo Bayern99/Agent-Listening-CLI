@@ -486,42 +486,45 @@ def _window_ratios(
     if n_win == 0:
         return ratio, residual, alive
     floor_per_sample = 10 ** (-90 / 10)
-    block = int(2 * sr)
+    block = int(8 * sr)
     per_block = max(1, (block - win) // hop)
-    for base in range(0, n_win, per_block):
-        win_lo = base * hop
-        win_hi = min(frames, (base + per_block - 1) * hop + win)
-        span = win_hi - win_lo
-        a = _read_frames(a_path, a_start + win_lo, span)
-        b = _read_frames(b_path, b_start + win_lo, span)
-        if not same_channels:
-            a = a.mean(axis=1, keepdims=True)
-            b = b.mean(axis=1, keepdims=True)
-        count = max(0, (span - win) // hop + 1)
-        if count == 0:
-            continue
-        ch = int(a.shape[1])
-        floor_win = win * floor_per_sample * ch
-        diff2 = (a - b) ** 2
-        a2 = a**2
-        b2 = b**2
-        cs_d = np.vstack([np.zeros((1, ch)), np.cumsum(diff2, axis=0)])
-        cs_a = np.concatenate([[0.0], np.cumsum(a2.sum(axis=1))])
-        cs_b = np.concatenate([[0.0], np.cumsum(b2.sum(axis=1))])
-        starts = np.arange(count) * hop
-        ends = starts + win
-        sa = cs_a[ends] - cs_a[starts]
-        sb = cs_b[ends] - cs_b[starts]
-        sd_ch = cs_d[ends] - cs_d[starts]
-        sd_tot = sd_ch.sum(axis=1)
-        active = (sa > floor_win) | (sb > floor_win)
-        if not np.any(active):
-            continue
-        den = np.maximum(np.maximum(sa[active], sb[active]), floor_win)
-        idx = base + np.nonzero(active)[0]
-        ratio[idx] = 10.0 * np.log10(np.maximum(sd_tot[active], 1e-30) / den)
-        residual[idx] = 10.0 * np.log10(np.maximum(sd_ch[active].max(axis=1), 1e-30) / win)
-        alive[idx] = True
+    with sf.SoundFile(str(a_path)) as fh_a, sf.SoundFile(str(b_path)) as fh_b:
+        for base in range(0, n_win, per_block):
+            win_lo = base * hop
+            win_hi = min(frames, (base + per_block - 1) * hop + win)
+            span = win_hi - win_lo
+            fh_a.seek(max(0, a_start + win_lo))
+            fh_b.seek(max(0, b_start + win_lo))
+            a = np.asarray(fh_a.read(span, dtype="float64", always_2d=True), dtype=np.float64)
+            b = np.asarray(fh_b.read(span, dtype="float64", always_2d=True), dtype=np.float64)
+            if not same_channels:
+                a = a.mean(axis=1, keepdims=True)
+                b = b.mean(axis=1, keepdims=True)
+            count = max(0, (span - win) // hop + 1)
+            if count == 0:
+                continue
+            ch = int(a.shape[1])
+            floor_win = win * floor_per_sample * ch
+            diff2 = (a - b) ** 2
+            a2 = a**2
+            b2 = b**2
+            cs_d = np.vstack([np.zeros((1, ch)), np.cumsum(diff2, axis=0)])
+            cs_a = np.concatenate([[0.0], np.cumsum(a2.sum(axis=1))])
+            cs_b = np.concatenate([[0.0], np.cumsum(b2.sum(axis=1))])
+            starts = np.arange(count) * hop
+            ends = starts + win
+            sa = cs_a[ends] - cs_a[starts]
+            sb = cs_b[ends] - cs_b[starts]
+            sd_ch = cs_d[ends] - cs_d[starts]
+            sd_tot = sd_ch.sum(axis=1)
+            active = (sa > floor_win) | (sb > floor_win)
+            if not np.any(active):
+                continue
+            den = np.maximum(np.maximum(sa[active], sb[active]), floor_win)
+            idx = base + np.nonzero(active)[0]
+            ratio[idx] = 10.0 * np.log10(np.maximum(sd_tot[active], 1e-30) / den)
+            residual[idx] = 10.0 * np.log10(np.maximum(sd_ch[active].max(axis=1), 1e-30) / win)
+            alive[idx] = True
     return ratio, residual, alive
 
 
@@ -586,60 +589,65 @@ def _spectral_and_erb_distances(
     cal = 2.0 / max(float(win * np.sum(hann**2)), 1e-30)
     quiet_lin = 10.0 ** (_ERB_QUIET_DBFS / 10.0)
     silence_rms = 10.0 ** (_SPECTRAL_SILENCE_DBFS / 20.0)
-    block = int(2 * sr)
+    block = int(8 * sr)
     per_block = max(1, (block - win) // hop)
-    for base in range(0, n_win, per_block):
-        win_lo = base * hop
-        win_hi = min(frames, (base + per_block - 1) * hop + win)
-        span = win_hi - win_lo
-        a = _read_frames(a_path, a_start + win_lo, span).mean(axis=1)
-        b = _read_frames(b_path, b_start + win_lo, span).mean(axis=1)
-        count = max(0, (span - win) // hop + 1)
-        if count == 0:
-            continue
-        fa = np.lib.stride_tricks.sliding_window_view(a, win)[::hop][:count]
-        fb = np.lib.stride_tricks.sliding_window_view(b, win)[::hop][:count]
-        fa_ac = fa - fa.mean(axis=1, keepdims=True)
-        fb_ac = fb - fb.mean(axis=1, keepdims=True)
-        rms_a = np.sqrt(np.mean(fa_ac**2, axis=1))
-        rms_b = np.sqrt(np.mean(fb_ac**2, axis=1))
-        active = (rms_a >= silence_rms) | (rms_b >= silence_rms)
-        if not np.any(active):
-            continue
-        pa = np.abs(np.fft.rfft(fa_ac[active] * hann, axis=1)) ** 2
-        pb = np.abs(np.fft.rfft(fb_ac[active] * hann, axis=1)) ** 2
-        zeros_col = np.zeros((pa.shape[0], 1))
-        cum_a = np.hstack([zeros_col, np.cumsum(pa, axis=1)])
-        cum_b = np.hstack([zeros_col, np.cumsum(pb, axis=1)])
-        level_a = 10.0 * np.log10(
-            np.maximum((cum_a[:, edge_bins[1:]] - cum_a[:, edge_bins[:-1]]) * cal, 1e-30)
-        )
-        level_b = 10.0 * np.log10(
-            np.maximum((cum_b[:, edge_bins[1:]] - cum_b[:, edge_bins[:-1]]) * cal, 1e-30)
-        )
-        top = np.maximum(level_a.max(axis=1, keepdims=True), level_b.max(axis=1, keepdims=True))
-        band_max = np.maximum(level_a, level_b)
-        considered = (band_max > (top - _SPECTRAL_DYNAMIC_DB)) & (band_max > _ERB_QUIET_DBFS)
-        deltas = np.minimum(np.abs(level_a - level_b), _SPECTRAL_CAP_DB)
-        counts_c = np.maximum(considered.sum(axis=1), 1)
-        spec_d = np.where(considered.sum(axis=1) > 0, (deltas * considered).sum(axis=1) / counts_c, 0.0)
+    with sf.SoundFile(str(a_path)) as fh_a, sf.SoundFile(str(b_path)) as fh_b:
+        for base in range(0, n_win, per_block):
+            win_lo = base * hop
+            win_hi = min(frames, (base + per_block - 1) * hop + win)
+            span = win_hi - win_lo
+            fh_a.seek(max(0, a_start + win_lo))
+            fh_b.seek(max(0, b_start + win_lo))
+            a = np.asarray(fh_a.read(span, dtype="float64", always_2d=True), dtype=np.float64).mean(axis=1)
+            b = np.asarray(fh_b.read(span, dtype="float64", always_2d=True), dtype=np.float64).mean(axis=1)
+            count = max(0, (span - win) // hop + 1)
+            if count == 0:
+                continue
+            fa = np.lib.stride_tricks.sliding_window_view(a, win)[::hop][:count]
+            fb = np.lib.stride_tricks.sliding_window_view(b, win)[::hop][:count]
+            fa_ac = fa - fa.mean(axis=1, keepdims=True)
+            fb_ac = fb - fb.mean(axis=1, keepdims=True)
+            rms_a = np.sqrt(np.mean(fa_ac**2, axis=1))
+            rms_b = np.sqrt(np.mean(fb_ac**2, axis=1))
+            active = (rms_a >= silence_rms) | (rms_b >= silence_rms)
+            if not np.any(active):
+                continue
+            pa = np.abs(np.fft.rfft(fa_ac[active] * hann, axis=1)) ** 2
+            pb = np.abs(np.fft.rfft(fb_ac[active] * hann, axis=1)) ** 2
+            zeros_col = np.zeros((pa.shape[0], 1))
+            cum_a = np.hstack([zeros_col, np.cumsum(pa, axis=1)])
+            cum_b = np.hstack([zeros_col, np.cumsum(pb, axis=1)])
+            level_a = 10.0 * np.log10(
+                np.maximum((cum_a[:, edge_bins[1:]] - cum_a[:, edge_bins[:-1]]) * cal, 1e-30)
+            )
+            level_b = 10.0 * np.log10(
+                np.maximum((cum_b[:, edge_bins[1:]] - cum_b[:, edge_bins[:-1]]) * cal, 1e-30)
+            )
+            top = np.maximum(level_a.max(axis=1, keepdims=True), level_b.max(axis=1, keepdims=True))
+            band_max = np.maximum(level_a, level_b)
+            considered = (band_max > (top - _SPECTRAL_DYNAMIC_DB)) & (band_max > _ERB_QUIET_DBFS)
+            deltas = np.minimum(np.abs(level_a - level_b), _SPECTRAL_CAP_DB)
+            counts_c = np.maximum(considered.sum(axis=1), 1)
+            spec_d = np.where(considered.sum(axis=1) > 0, (deltas * considered).sum(axis=1) / counts_c, 0.0)
 
-        # ERB simultaneous masking & JND audibility margin (phase-invariant)
-        erb_pa = np.maximum((cum_a[:, erb_bins[1:]] - cum_a[:, erb_bins[:-1]]) * cal, 1e-30)
-        erb_pb = np.maximum((cum_b[:, erb_bins[1:]] - cum_b[:, erb_bins[:-1]]) * cal, 1e-30)
-        erb_la = 10.0 * np.log10(erb_pa)
-        erb_lb = 10.0 * np.log10(erb_pb)
-        masker = np.minimum(erb_pa, erb_pb)
-        mask_thr = np.maximum(masker @ spread_lin.T, quiet_lin)
-        erb_top = np.maximum(erb_la.max(axis=1, keepdims=True), erb_lb.max(axis=1, keepdims=True))
-        audible = (np.maximum(erb_pa, erb_pb) > mask_thr) & (np.maximum(erb_la, erb_lb) > (erb_top - 45.0))
-        excess = np.where(audible, np.maximum(0.0, np.abs(erb_lb - erb_la) - _ERB_JND_DB), 0.0)
-        margin_val = excess.max(axis=1) if excess.shape[1] > 0 else np.zeros(pa.shape[0])
+            # ERB simultaneous masking & JND audibility margin (phase-invariant)
+            erb_pa = np.maximum((cum_a[:, erb_bins[1:]] - cum_a[:, erb_bins[:-1]]) * cal, 1e-30)
+            erb_pb = np.maximum((cum_b[:, erb_bins[1:]] - cum_b[:, erb_bins[:-1]]) * cal, 1e-30)
+            erb_la = 10.0 * np.log10(erb_pa)
+            erb_lb = 10.0 * np.log10(erb_pb)
+            masker = np.minimum(erb_pa, erb_pb)
+            mask_thr = np.maximum(masker @ spread_lin.T, quiet_lin)
+            erb_top = np.maximum(erb_la.max(axis=1, keepdims=True), erb_lb.max(axis=1, keepdims=True))
+            audible = (np.maximum(erb_pa, erb_pb) > mask_thr) & (
+                np.maximum(erb_la, erb_lb) > (erb_top - 45.0)
+            )
+            excess = np.where(audible, np.maximum(0.0, np.abs(erb_lb - erb_la) - _ERB_JND_DB), 0.0)
+            margin_val = excess.max(axis=1) if excess.shape[1] > 0 else np.zeros(pa.shape[0])
 
-        idx = base + np.nonzero(active)[0]
-        distance[idx] = spec_d
-        erb_margin[idx] = margin_val
-        alive[idx] = True
+            idx = base + np.nonzero(active)[0]
+            distance[idx] = spec_d
+            erb_margin[idx] = margin_val
+            alive[idx] = True
     return distance, erb_margin, alive, n_erb
 
 
@@ -737,56 +745,69 @@ def _stereo_differences(
     corr_diff = np.zeros(n_win)
     alive = np.zeros(n_win, dtype=bool)
     silence_pwr = 10.0 ** (_SPECTRAL_SILENCE_DBFS / 10.0)
-    block = int(2 * sr)
+    block = int(8 * sr)
     per_block = max(1, (block - win) // hop)
-    for base in range(0, n_win, per_block):
-        win_lo = base * hop
-        win_hi = min(frames, (base + per_block - 1) * hop + win)
-        span = win_hi - win_lo
-        a = _read_frames(a_path, a_start + win_lo, span)
-        b = _read_frames(b_path, b_start + win_lo, span)
-        count = max(0, (span - win) // hop + 1)
-        if count == 0:
-            continue
-        la = np.lib.stride_tricks.sliding_window_view(a[:, 0], win)[::hop][:count]
-        ra = np.lib.stride_tricks.sliding_window_view(a[:, 1], win)[::hop][:count]
-        lb = np.lib.stride_tricks.sliding_window_view(b[:, 0], win)[::hop][:count]
-        rb = np.lib.stride_tricks.sliding_window_view(b[:, 1], win)[::hop][:count]
-        ea_l = np.mean(la**2, axis=1)
-        ea_r = np.mean(ra**2, axis=1)
-        eb_l = np.mean(lb**2, axis=1)
-        eb_r = np.mean(rb**2, axis=1)
-        active = ((ea_l + ea_r) > silence_pwr) & ((eb_l + eb_r) > silence_pwr)
-        if not np.any(active):
-            continue
-        ild_a = 10.0 * np.log10(np.maximum(ea_l[active], 1e-12) / np.maximum(ea_r[active], 1e-12))
-        ild_b = 10.0 * np.log10(np.maximum(eb_l[active], 1e-12) / np.maximum(eb_r[active], 1e-12))
-        ma = (la[active] + ra[active]) * 0.5
-        sa = (la[active] - ra[active]) * 0.5
-        mb = (lb[active] + rb[active]) * 0.5
-        sb = (lb[active] - rb[active]) * 0.5
-        ea_side = np.mean(sa**2, axis=1)
-        eb_side = np.mean(sb**2, axis=1)
-        ea_mid = np.mean(ma**2, axis=1)
-        eb_mid = np.mean(mb**2, axis=1)
-        side_audible = np.maximum(ea_side, eb_side) > silence_pwr
-        ms_a = 10.0 * np.log10(np.maximum(ea_side, silence_pwr) / np.maximum(ea_mid, 1e-12))
-        ms_b = 10.0 * np.log10(np.maximum(eb_side, silence_pwr) / np.maximum(eb_mid, 1e-12))
-        da = np.sqrt(np.maximum(ea_l[active] * ea_r[active], 1e-30))
-        db = np.sqrt(np.maximum(eb_l[active] * eb_r[active], 1e-30))
-        ca = np.mean(la[active] * ra[active], axis=1) / da
-        cb = np.mean(lb[active] * rb[active], axis=1) / db
-        # Require stereo residual above -75 dBFS audibility floor so near-null noise never triggers
-        st_res = np.maximum(
-            np.mean((lb[active] - la[active]) ** 2, axis=1),
-            np.mean((rb[active] - ra[active]) ** 2, axis=1),
-        )
-        res_audible = st_res > (10.0 ** (-75.0 / 10.0))
-        idx = base + np.nonzero(active)[0]
-        ild_diff[idx] = np.where(res_audible, np.abs(ild_b - ild_a), 0.0)
-        ms_diff[idx] = np.where(res_audible & side_audible, np.abs(ms_b - ms_a), 0.0)
-        corr_diff[idx] = np.where(res_audible, np.abs(cb - ca), 0.0)
-        alive[idx] = True
+    inv_win = 1.0 / float(win)
+    with sf.SoundFile(str(a_path)) as fh_a, sf.SoundFile(str(b_path)) as fh_b:
+        for base in range(0, n_win, per_block):
+            win_lo = base * hop
+            win_hi = min(frames, (base + per_block - 1) * hop + win)
+            span = win_hi - win_lo
+            fh_a.seek(max(0, a_start + win_lo))
+            fh_b.seek(max(0, b_start + win_lo))
+            a = np.asarray(fh_a.read(span, dtype="float64", always_2d=True), dtype=np.float64)
+            b = np.asarray(fh_b.read(span, dtype="float64", always_2d=True), dtype=np.float64)
+            count = max(0, (span - win) // hop + 1)
+            if count == 0:
+                continue
+            starts = np.arange(count) * hop
+            ends = starts + win
+
+            def _win_mean(
+                vec: npt.NDArray[Any],
+                st: npt.NDArray[Any] = starts,
+                en: npt.NDArray[Any] = ends,
+            ) -> npt.NDArray[Any]:
+                cs = np.empty(vec.size + 1, dtype=np.float64)
+                cs[0] = 0.0
+                np.cumsum(vec, out=cs[1:])
+                return np.asarray((cs[en] - cs[st]) * inv_win, dtype=np.float64)
+
+            al, ar = a[:, 0], a[:, 1]
+            bl, br = b[:, 0], b[:, 1]
+            ea_l = _win_mean(al * al)
+            ea_r = _win_mean(ar * ar)
+            eb_l = _win_mean(bl * bl)
+            eb_r = _win_mean(br * br)
+            active = ((ea_l + ea_r) > silence_pwr) & ((eb_l + eb_r) > silence_pwr)
+            if not np.any(active):
+                continue
+            ea_lr = _win_mean(al * ar)[active]
+            eb_lr = _win_mean(bl * br)[active]
+            ea_la, ea_ra = ea_l[active], ea_r[active]
+            eb_la, eb_ra = eb_l[active], eb_r[active]
+            ild_a = 10.0 * np.log10(np.maximum(ea_la, 1e-12) / np.maximum(ea_ra, 1e-12))
+            ild_b = 10.0 * np.log10(np.maximum(eb_la, 1e-12) / np.maximum(eb_ra, 1e-12))
+            ea_mid = np.maximum(0.25 * (ea_la + ea_ra + 2.0 * ea_lr), 0.0)
+            ea_side = np.maximum(0.25 * (ea_la + ea_ra - 2.0 * ea_lr), 0.0)
+            eb_mid = np.maximum(0.25 * (eb_la + eb_ra + 2.0 * eb_lr), 0.0)
+            eb_side = np.maximum(0.25 * (eb_la + eb_ra - 2.0 * eb_lr), 0.0)
+            side_audible = np.maximum(ea_side, eb_side) > silence_pwr
+            ms_a = 10.0 * np.log10(np.maximum(ea_side, silence_pwr) / np.maximum(ea_mid, 1e-12))
+            ms_b = 10.0 * np.log10(np.maximum(eb_side, silence_pwr) / np.maximum(eb_mid, 1e-12))
+            da = np.sqrt(np.maximum(ea_la * ea_ra, 1e-30))
+            db = np.sqrt(np.maximum(eb_la * eb_ra, 1e-30))
+            ca = ea_lr / da
+            cb = eb_lr / db
+            dl = bl - al
+            dr = br - ar
+            st_res = np.maximum(_win_mean(dl * dl)[active], _win_mean(dr * dr)[active])
+            res_audible = st_res > (10.0 ** (-75.0 / 10.0))
+            idx = base + np.nonzero(active)[0]
+            ild_diff[idx] = np.where(res_audible, np.abs(ild_b - ild_a), 0.0)
+            ms_diff[idx] = np.where(res_audible & side_audible, np.abs(ms_b - ms_a), 0.0)
+            corr_diff[idx] = np.where(res_audible, np.abs(cb - ca), 0.0)
+            alive[idx] = True
     marked = (
         (ild_diff > _STEREO_ILD_JND_DB) | (ms_diff > _STEREO_MS_JND_DB) | (corr_diff > _STEREO_CORR_JND)
     ) & alive
@@ -1873,6 +1894,20 @@ def _parabolic_peak_hz(
     return float(freqs[k]), peak_val
 
 
+def _boxcar_mean(arr: npt.NDArray[Any], win: int) -> npt.NDArray[Any]:
+    """O(N) prefix-sum moving average matching np.convolve(arr, ones(win)/win, 'same')."""
+    if win <= 1 or arr.size == 0:
+        return np.asarray(arr, dtype=np.float64)
+    n = int(arr.size)
+    if win > n:
+        return np.convolve(arr, np.ones(win, dtype=np.float64) / float(win), mode="same")
+    off = win // 2
+    buf = np.zeros(n + win, dtype=np.float64)
+    np.cumsum(arr, dtype=np.float64, out=buf[off + 1 : off + 1 + n])
+    buf[off + 1 + n :] = buf[off + n]
+    return (buf[win:] - buf[:-win]) / float(win)
+
+
 def _profile_arrays(data: npt.NDArray[Any], sr: int, base_s: float) -> dict[str, Any]:
     """Culture-neutral deterministic acoustic profile (Hz, dBFS, ms, s, relative cents, ERB)."""
     if data.size == 0 or data.shape[0] < 64:
@@ -1936,9 +1971,8 @@ def _profile_arrays(data: npt.NDArray[Any], sr: int, base_s: float) -> dict[str,
     if data.shape[1] >= 2:
         lef, rig = data[:, 0], data[:, 1]
         win_st = max(1, int(0.05 * sr))
-        kern = np.ones(win_st) / win_st
-        l_e = np.convolve(lef**2, kern, mode="same")[::hop]
-        r_e = np.convolve(rig**2, kern, mode="same")[::hop]
+        l_e = _boxcar_mean(lef**2, win_st)[::hop]
+        r_e = _boxcar_mean(rig**2, win_st)[::hop]
         l_only = np.maximum(l_e - 1.2 * r_e, 0.0)
         r_only = np.maximum(r_e - 1.2 * l_e, 0.0)
         for zn, ze in (("left", l_only), ("right", r_only)):
@@ -1986,7 +2020,7 @@ def _profile_arrays(data: npt.NDArray[Any], sr: int, base_s: float) -> dict[str,
     med_rise_ms: float | None = None
     if seg_att.size >= int(0.1 * sr):
         w_env = max(1, int(0.005 * sr))
-        env = np.sqrt(np.convolve(seg_att**2, np.ones(w_env) / w_env, mode="same"))
+        env = np.sqrt(np.maximum(_boxcar_mean(seg_att**2, w_env), 0.0))
         e_max = float(env.max())
         if e_max > 1e-5:
             peaks: list[int] = []
@@ -2729,7 +2763,6 @@ def select_roi_spans(
         seg = score[start_i : min(n_sec, start_i + win_sec)]
         return float(seg.mean()) if seg.size > 0 else 0.0
 
-    # Stratify evenly across the full duration; skip silent strata and backfill from active regions
     if max_spans >= 2 and n_sec >= win_sec * max_spans:
         spans: list[tuple[float, float]] = []
         for k in range(max_spans):
@@ -2756,7 +2789,6 @@ def select_roi_spans(
             spans.sort(key=lambda sp: sp[0])
             return tuple(spans)
 
-    # Single-span or tight-duration selection: highest-scoring full window, then non-overlapping active spans
     max_st = max(0, n_sec - win_sec)
     cand_starts = sorted(range(0, max_st + 1), key=lambda i: -_window_score(i))
     best_first = cand_starts[0] if cand_starts else 0
@@ -3152,6 +3184,9 @@ def describe(inp: Input, focus: tuple[float, float] | None, kinds: Sequence[str]
             result = _spectrum(data, inp.format.sample_rate, base_s)
             if profile.get("available"):
                 result["register_levels_db"] = profile["register_levels_db"]
+                result["band_level_db"] = profile["band_level_db"]
+                result["band_modulation_db"] = profile["band_modulation_db"]
+                result["band_voice_clarity"] = profile["band_voice_clarity"]
                 result["stationary_resonance"] = profile["stationary_resonance"]
                 result["tuning_and_beating"] = profile["tuning_and_beating"]
         elif kind == "stereo":

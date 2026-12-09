@@ -25,6 +25,7 @@ DECISIONS_URL = "https://generativelanguage.googleapis.com/v1beta/decisions"
 _VERSION_RE = re.compile(r"(\d+\.\d+\.\d+)")
 _FILE_URI_RE = re.compile(r"files/\S+")
 _FENCE_RE = re.compile(r"^\s*```(?:json)?\s*(.*?)\s*```\s*$", re.DOTALL)
+_THINK_BLOCK_RE = re.compile(r"<(?:think|thought)>.*?</(?:think|thought)>", re.DOTALL | re.IGNORECASE)
 _RETRY_AFTER_RE = re.compile(r"retry in ((?:\d+(?:\.\d+)?[hms])+)", re.IGNORECASE)
 _DURATION_PART_RE = re.compile(r"(\d+(?:\.\d+)?)([hms])", re.IGNORECASE)
 
@@ -45,6 +46,18 @@ _AUDIO_MIMES: tuple[tuple[str, str], ...] = (
     (".aif", "audio/aiff"),
     (".aiff", "audio/aiff"),
 )
+_AUDIO_FORMATS: tuple[tuple[str, str], ...] = (
+    (".mp3", "mp3"),
+    (".wav", "wav"),
+    (".flac", "flac"),
+    (".ogg", "ogg"),
+    (".oga", "ogg"),
+    (".opus", "opus"),
+    (".m4a", "m4a"),
+    (".aif", "aiff"),
+    (".aiff", "aiff"),
+)
+OPENAI_AUDIO_MODES = ("auto", "input_audio", "audio_url")
 
 
 class ProviderError(Exception):
@@ -64,6 +77,9 @@ class Reply:
     latency_s: float
     cli_version: str
     attempts: int
+    provider: str = "gemini-api"
+    model: str | None = None
+    schema_constrained: bool = True
 
 
 def _hinted_delay_s(message: str) -> float | None:
@@ -303,6 +319,9 @@ def listen(
             latency_s=latency_s,
             cli_version=cli_version,
             attempts=attempts,
+            provider="gemini-api",
+            model=model,
+            schema_constrained=True,
         )
     finally:
         for file_uri in uploads:
@@ -461,3 +480,444 @@ def decide_optional(
         )
     except (ProviderError, OSError):
         return None
+
+
+def _audio_format_name(path: Path) -> str:
+    suffix = path.suffix.lower()
+    for ext, fmt in _AUDIO_FORMATS:
+        if suffix == ext:
+            return fmt
+    return "wav"
+
+
+def _openai_urls(base_url: str) -> tuple[str, str]:
+    """Normalize an OpenAI-compatible base URL into (models_url, chat_completions_url)."""
+    raw = base_url.strip().rstrip("/")
+    if not raw:
+        raise ProviderError("OPENAI_BAD_ENDPOINT", "OpenAI-compatible endpoint URL is empty", 2)
+    if raw.endswith("/chat/completions"):
+        root = raw[: -len("/chat/completions")]
+        return f"{root}/models", raw
+    if raw.endswith("/v1"):
+        return f"{raw}/models", f"{raw}/chat/completions"
+    return f"{raw}/v1/models", f"{raw}/v1/chat/completions"
+
+
+def _openai_headers(api_key: str | None) -> dict[str, str]:
+    headers = {"Content-Type": "application/json", "Accept": "application/json"}
+    token = (api_key or "").strip()
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    return headers
+
+
+def resolve_openai_api_key(api_key_env: str | None = None) -> str | None:
+    """Resolve optional Bearer token from the named env var (never touches CLI secrets)."""
+    if api_key_env:
+        val = (os.environ.get(api_key_env) or "").strip()
+        return val or None
+    val = (os.environ.get("AGENT_LISTENING_API_KEY") or "").strip()
+    return val or None
+
+
+def probe_openai(
+    base_url: str,
+    *,
+    api_key: str | None = None,
+    timeout_s: float = 10.0,
+) -> tuple[bool, tuple[str, ...], str]:
+    """Probe GET /v1/models on an OpenAI-compatible server."""
+    try:
+        models_url, _ = _openai_urls(base_url)
+    except ProviderError as exc:
+        return False, (), exc.message
+    headers = {"Accept": "application/json"}
+    if api_key and api_key.strip():
+        headers["Authorization"] = f"Bearer {api_key.strip()}"
+    req = urllib.request.Request(models_url, headers=headers, method="GET")
+    try:
+        with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+            raw = resp.read().decode("utf-8", errors="replace")
+    except urllib.error.HTTPError as exc:
+        return False, (), f"HTTP {exc.code}"
+    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        return False, (), str(exc)
+    try:
+        body = json.loads(raw)
+    except json.JSONDecodeError:
+        return False, (), "non-JSON /v1/models response"
+    models: list[str] = []
+    if isinstance(body, dict) and isinstance(body.get("data"), list):
+        for item in body["data"]:
+            if isinstance(item, dict) and isinstance(item.get("id"), str) and item["id"].strip():
+                models.append(item["id"].strip())
+    return True, tuple(models), "ok"
+
+
+def _strip_thinking_and_fence(text: str) -> str:
+    cleaned = _THINK_BLOCK_RE.sub("", text).strip()
+    fenced = _strip_fence(cleaned)
+    if fenced.startswith("{"):
+        return fenced
+    start = fenced.find("{")
+    end = fenced.rfind("}")
+    if start != -1 and end > start:
+        return fenced[start : end + 1]
+    return fenced
+
+
+def _schema_vocabulary_hint(schema: Mapping[str, object]) -> str:
+    """Two-layer structured output: expose exact enum values in prompt text alongside grammar masks."""
+    props = schema.get("properties")
+    if not isinstance(props, Mapping):
+        return ""
+    lines = ["Return a single JSON object conforming strictly to this output contract:"]
+    req = schema.get("required")
+    if isinstance(req, list):
+        lines.append(f"- Required top-level keys: {', '.join(str(k) for k in req)}.")
+    claims_prop = props.get("claims")
+    if isinstance(claims_prop, Mapping):
+        items = claims_prop.get("items")
+        cprops = items.get("properties") if isinstance(items, Mapping) else None
+        if isinstance(cprops, Mapping):
+            lines.append(
+                "- Each item in `claims` has keys: text, aspect, scale, loci, relation, basis, confidence."
+            )
+            for field in ("aspect", "scale", "relation", "basis", "confidence"):
+                fspec = cprops.get(field)
+                if isinstance(fspec, Mapping) and isinstance(fspec.get("enum"), list):
+                    vals = ", ".join(str(v) for v in fspec["enum"])
+                    lines.append(f"  - `{field}` enum: {vals}.")
+            loci_spec = cprops.get("loci")
+            if isinstance(loci_spec, Mapping):
+                litems = loci_spec.get("items")
+                lprops = litems.get("properties") if isinstance(litems, Mapping) else None
+                if isinstance(lprops, Mapping):
+                    clip_spec = lprops.get("clip")
+                    clip_vals = (
+                        ", ".join(str(v) for v in clip_spec["enum"])
+                        if isinstance(clip_spec, Mapping) and isinstance(clip_spec.get("enum"), list)
+                        else "A"
+                    )
+                    lines.append(
+                        f"  - Each `loci` object has required keys `clip` (one of: {clip_vals}), "
+                        "`start` (number, seconds), `end` (number, seconds), optional `voice` (string)."
+                    )
+    assess_prop = props.get("assessments")
+    if isinstance(assess_prop, Mapping):
+        aitems = assess_prop.get("items")
+        aprops = aitems.get("properties") if isinstance(aitems, Mapping) else None
+        if isinstance(aprops, Mapping):
+            lines.append(
+                "- Each item in `assessments` has keys: target, verdict, claims (array of ints), note."
+            )
+            for field in ("target", "verdict"):
+                fspec = aprops.get(field)
+                if isinstance(fspec, Mapping) and isinstance(fspec.get("enum"), list):
+                    vals = ", ".join(str(v) for v in fspec["enum"])
+                    lines.append(f"  - `{field}` enum: {vals}.")
+    return "\n".join(lines)
+
+
+def _openai_audio_part(path: Path, audio_mode: str) -> dict[str, object]:
+    b64 = base64.b64encode(path.read_bytes()).decode("ascii")
+    if audio_mode == "audio_url":
+        mime = _audio_mime_type(path)
+        return {"type": "audio_url", "audio_url": {"url": f"data:{mime};base64,{b64}"}}
+    return {"type": "input_audio", "input_audio": {"data": b64, "format": _audio_format_name(path)}}
+
+
+def _map_openai_usage(raw: object) -> dict[str, int]:
+    usage = raw if isinstance(raw, dict) else {}
+    in_tok = int(usage.get("prompt_tokens") or usage.get("input_tokens") or 0)
+    out_tok = int(usage.get("completion_tokens") or usage.get("output_tokens") or 0)
+    audio_tok = 0
+    in_details = usage.get("prompt_tokens_details")
+    if isinstance(in_details, dict):
+        audio_tok = int(in_details.get("audio_tokens") or 0)
+    th_tok = 0
+    out_details = usage.get("completion_tokens_details")
+    if isinstance(out_details, dict):
+        th_tok = int(out_details.get("reasoning_tokens") or 0)
+    return {
+        "input_tokens": in_tok,
+        "audio_tokens": audio_tok,
+        "output_tokens": out_tok,
+        "thought_tokens": th_tok,
+    }
+
+
+def _openai_reply_text(body: Mapping[str, object]) -> str:
+    choices = body.get("choices")
+    if not isinstance(choices, list) or not choices:
+        raise ProviderError("PROVIDER_BAD_OUTPUT", "OpenAI-compatible response missing choices", 1)
+    first = choices[0]
+    if not isinstance(first, Mapping):
+        raise ProviderError("PROVIDER_BAD_OUTPUT", "OpenAI-compatible choice is not an object", 1)
+    msg = first.get("message")
+    if not isinstance(msg, Mapping):
+        raise ProviderError("PROVIDER_BAD_OUTPUT", "OpenAI-compatible choice missing message", 1)
+    content = msg.get("content")
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts: list[str] = []
+        for item in content:
+            if isinstance(item, Mapping) and isinstance(item.get("text"), str):
+                parts.append(item["text"])
+        return "".join(parts)
+    raise ProviderError("PROVIDER_BAD_OUTPUT", "OpenAI-compatible message content missing text", 1)
+
+
+def _post_openai_json(
+    url: str,
+    payload_obj: Mapping[str, object],
+    *,
+    api_key: str | None,
+    timeout_s: float,
+    sleep: Callable[[float], object],
+) -> tuple[dict[str, object], int]:
+    data = json.dumps(payload_obj, ensure_ascii=False).encode("utf-8")
+    req = urllib.request.Request(url, data=data, headers=_openai_headers(api_key), method="POST")
+    attempts = 0
+    while True:
+        attempts += 1
+        try:
+            with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+                raw_text = resp.read().decode("utf-8")
+            break
+        except urllib.error.HTTPError as exc:
+            err_body = ""
+            with contextlib.suppress(Exception):
+                err_body = exc.read().decode("utf-8", errors="replace")
+            if exc.code in _RETRYABLE_HTTP_CODES and attempts < _MAX_ATTEMPTS:
+                sleep(_DECISION_BACKOFF_S[min(attempts - 1, len(_DECISION_BACKOFF_S) - 1)])
+                continue
+            code = "PROVIDER_AUTH" if exc.code in (401, 403) else f"OPENAI_HTTP_{exc.code}"
+            raise ProviderError(
+                code, f"HTTP {exc.code}: {err_body[:400]}", 3 if code == "PROVIDER_AUTH" else 1
+            ) from exc
+        except (urllib.error.URLError, TimeoutError, OSError) as exc:
+            if attempts < _MAX_ATTEMPTS:
+                sleep(_DECISION_BACKOFF_S[min(attempts - 1, len(_DECISION_BACKOFF_S) - 1)])
+                continue
+            raise ProviderError("OPENAI_CONNECTION_ERROR", str(exc), 1) from exc
+    try:
+        parsed = json.loads(raw_text)
+    except json.JSONDecodeError as exc:
+        raise ProviderError(
+            "PROVIDER_BAD_OUTPUT", f"OpenAI-compatible response is not JSON: {raw_text[:200]!r}", 1
+        ) from exc
+    if not isinstance(parsed, dict):
+        raise ProviderError("PROVIDER_BAD_OUTPUT", "OpenAI-compatible response is not a JSON object", 1)
+    return parsed, attempts
+
+
+def listen_openai(
+    *,
+    base_url: str,
+    model: str | None,
+    thinking: str,
+    system: str,
+    prompt: str,
+    audio: Sequence[Path],
+    schema: Mapping[str, object],
+    api_key: str | None = None,
+    audio_mode: str = "auto",
+    timeout_s: float = 300.0,
+    max_tokens: int = 2048,
+    sleep: Callable[[float], object] = time.sleep,
+) -> Reply:
+    """One non-streaming structured call against an OpenAI-compatible multimodal endpoint.
+
+    Negotiates audio content part shape (`input_audio` -> `audio_url` in `auto` mode)
+    and structured output mode (`json_schema` -> `json_object` -> omitted `response_format`
+    on HTTP 400/422, e.g. SGLang `--grammar-backend none`).
+    """
+    _, chat_url = _openai_urls(base_url)
+    resolved_model = (model or "").strip()
+    if not resolved_model:
+        ok, discovered, detail = probe_openai(base_url, api_key=api_key, timeout_s=min(15.0, timeout_s))
+        if not ok or not discovered:
+            raise ProviderError(
+                "OPENAI_NO_MODEL",
+                f"no model specified and /v1/models discovery failed on {base_url}: {detail}",
+                3,
+            )
+        resolved_model = discovered[0]
+
+    schema_hint = _schema_vocabulary_hint(schema)
+    full_system = f"{system.rstrip()}\n\n{schema_hint}" if schema_hint else system
+    audio_paths = [Path(p) for p in audio]
+
+    def _build_body(mode: str, fmt_mode: str) -> dict[str, object]:
+        if audio_paths:
+            user_content: object = [
+                *[_openai_audio_part(p, mode) for p in audio_paths],
+                {"type": "text", "text": prompt},
+            ]
+        else:
+            user_content = prompt
+        req_body: dict[str, object] = {
+            "model": resolved_model,
+            "messages": [
+                {"role": "system", "content": full_system},
+                {"role": "user", "content": user_content},
+            ],
+            "temperature": 0.0,
+            "max_tokens": max_tokens,
+        }
+        if fmt_mode == "json_schema":
+            req_body["response_format"] = {
+                "type": "json_schema",
+                "json_schema": {
+                    "name": "agent_listening_output",
+                    "strict": True,
+                    "schema": dict(schema),
+                },
+            }
+        elif fmt_mode == "json_object":
+            req_body["response_format"] = {"type": "json_object"}
+        return req_body
+
+    modes_to_try = (
+        ("input_audio", "audio_url")
+        if (audio_mode == "auto" and audio_paths)
+        else (("input_audio",) if audio_mode == "auto" else (audio_mode,))
+    )
+    started = time.monotonic()
+    total_attempts = 0
+    schema_constrained = True
+    body_resp: dict[str, object] | None = None
+    last_err: ProviderError | None = None
+
+    for mode in modes_to_try:
+        for fmt_mode in ("json_schema", "json_object", "none"):
+            try:
+                body_resp, used = _post_openai_json(
+                    chat_url,
+                    _build_body(mode, fmt_mode),
+                    api_key=api_key,
+                    timeout_s=timeout_s,
+                    sleep=sleep,
+                )
+                total_attempts += used
+                schema_constrained = fmt_mode == "json_schema"
+                break
+            except ProviderError as exc:
+                last_err = exc
+                if exc.code not in ("OPENAI_HTTP_400", "OPENAI_HTTP_422"):
+                    raise
+                msg_low = exc.message.lower()
+                if "at most" in msg_low and "audio" in msg_low:
+                    raise
+                audio_rejected = any(
+                    tok in msg_low for tok in ("input_audio", "audio_url", "content part", "invalid type")
+                )
+                if audio_rejected and mode != modes_to_try[-1]:
+                    break
+        if body_resp is not None:
+            break
+
+    if body_resp is None:
+        raise last_err or ProviderError("OPENAI_ERROR", "OpenAI-compatible request failed", 1)
+
+    latency_s = time.monotonic() - started
+    text = _openai_reply_text(body_resp)
+    cleaned = _strip_thinking_and_fence(text)
+    try:
+        payload = json.loads(cleaned)
+    except json.JSONDecodeError as exc:
+        raise ProviderError(
+            "PROVIDER_BAD_PAYLOAD", f"OpenAI-compatible reply text is not JSON: {text[:200]!r}", 1
+        ) from exc
+    if not isinstance(payload, dict):
+        raise ProviderError("PROVIDER_BAD_PAYLOAD", "OpenAI-compatible reply JSON is not an object", 1)
+    raw_id = body_resp.get("id")
+    returned_model = str(body_resp.get("model") or resolved_model)
+    return Reply(
+        payload=payload,
+        text=text,
+        interaction_id=str(raw_id) if raw_id is not None else None,
+        usage=_map_openai_usage(body_resp.get("usage")),
+        latency_s=latency_s,
+        cli_version="openai-compat-v1",
+        attempts=total_attempts,
+        provider="openai-compatible",
+        model=returned_model,
+        schema_constrained=schema_constrained,
+    )
+
+
+def _sidecar_url(base_url: str, path: str) -> str:
+    raw = base_url.strip().rstrip("/")
+    if not raw:
+        raise ProviderError("SIDECAR_BAD_URL", "sidecar URL is empty", 2)
+    return f"{raw}/{path.lstrip('/')}"
+
+
+def probe_sidecar(base_url: str, *, timeout_s: float = 5.0) -> tuple[bool, dict[str, object], str]:
+    """Probe GET /health on a decoupled Tier 0.5 neural-symbolic sidecar server."""
+    try:
+        url = _sidecar_url(base_url, "/health")
+    except ProviderError as exc:
+        return False, {}, exc.message
+    req = urllib.request.Request(url, headers={"Accept": "application/json"}, method="GET")
+    try:
+        with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+            raw = resp.read().decode("utf-8", errors="replace")
+    except urllib.error.HTTPError as exc:
+        return False, {}, f"HTTP {exc.code}"
+    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        return False, {}, str(exc)
+    try:
+        body = json.loads(raw)
+    except json.JSONDecodeError:
+        return False, {}, "non-JSON /health response"
+    if not isinstance(body, dict):
+        return False, {}, "non-object /health response"
+    return bool(body.get("ok", True)), body, "ok"
+
+
+def extract_sidecar(
+    *,
+    base_url: str,
+    audio_path: Path,
+    task: str,
+    focus: tuple[float, float] | None = None,
+    question: str | None = None,
+    timeout_s: float = 120.0,
+) -> dict[str, object] | None:
+    """Call POST /v1/analyze on a Tier 0.5 sidecar over stdlib HTTP; returns None on unavailability."""
+    try:
+        url = _sidecar_url(base_url, "/v1/analyze")
+    except ProviderError:
+        return None
+    req_body: dict[str, object] = {
+        "audio_path": str(Path(audio_path).resolve()),
+        "task": task,
+        "focus": [float(focus[0]), float(focus[1])] if focus is not None else None,
+        "question": question,
+    }
+    data = json.dumps(req_body, ensure_ascii=False).encode("utf-8")
+    req = urllib.request.Request(
+        url,
+        data=data,
+        headers={"Content-Type": "application/json", "Accept": "application/json"},
+        method="POST",
+    )
+    started = time.monotonic()
+    try:
+        with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+            raw = resp.read().decode("utf-8", errors="replace")
+    except (urllib.error.HTTPError, urllib.error.URLError, TimeoutError, OSError):
+        return None
+    try:
+        parsed = json.loads(raw)
+    except json.JSONDecodeError:
+        return None
+    if not isinstance(parsed, dict):
+        return None
+    if "latency_s" not in parsed:
+        parsed["latency_s"] = round(time.monotonic() - started, 3)
+    return parsed
