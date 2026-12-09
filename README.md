@@ -2,17 +2,24 @@
 
 English | [中文](README.zh-CN.md)
 
-Agent Listening produces time-located, deterministically checked audio evidence for composing agents. It pairs a `numpy` and `soundfile` signal verifier with an optional local Tier 0.5 neural-symbolic sidecar, calibrated `gemini-decision-1` verification, and [`gemini-api`](https://github.com/google-gemini/gemini-api-cli) or OpenAI-compatible local endpoints.
+Agent Listening is a multi-tier audio perception and verification CLI for composing agents. It turns raw audio into time-located, hash-bound, deterministically checked [`agent-listening/evidence` v1](src/agent_listening/evidence-1.schema.json) JSON — running fully local at `$0`, hybrid with Conformal Risk Control, or full cloud. The core wheel is 111 KB (`numpy` and `soundfile` only).
 
-Schema contract: [`src/agent_listening/evidence-1.schema.json`](src/agent_listening/evidence-1.schema.json).
+## How it works
 
-## Why wrap `gemini-api`
+| Layer | Role |
+| --- | --- |
+| **Tier 0 · Lossless DSP** | Pure-NumPy psychoacoustics on raw PCM (waveform, 1/12-oct spectra, ERB/JND masking, stereo, STL protection, stem `ddmin`). Resolves identical, near-null, phase-only, and acoustically decidable edits at 0 model calls. |
+| **Tier 0.5 · Local Neural-Symbolic (`--sidecar`)** | Optional decoupled HTTP sidecar (`sidecar/`: Apache-2.0 20M AMT, MIT DBN-free beat tracker, continuous-peak tuning physics) emitting culture-neutral physical events gated by Conformal Risk Control (CRC). |
+| **Tier 1 · Calibrated Decisions** | `gemini-decision-1` zero-output-token selective choices, bounded atomic claim checks, A/B order-symmetry tests, `--context` text-only separation, and 5-anchor MUSHRA blind calibration. |
+| **Tier 2 · Generative Listening** | VoI-gated probes with diagnostic transforms (`RES`, `BAND`, `SIDE`, `SLOW`) for open description, relational reasoning, and goal-blind `review` — via `gemini-4-hydrogen` (`gemini-api`) or any local/LAN OpenAI-compatible server (`--endpoint`). |
 
-The `gemini-api` CLI sends audio through a roughly 16 Kbps mono channel at 32 tokens per second. Calling it directly misses stereo differences, narrowband resonance, subtle timing and pitch edits, phase-only re-renders, clip order flips, and confirmation bias from leaked goals.
+**Presets (`--preset`)**: `local` (`$0` via `--sidecar` and/or `--endpoint`), `hybrid` (local/sidecar + cloud CRC cascade), `cloud` (default), `max` (deeper reasoning). Full design and benchmarks: [docs/architecture.md](docs/architecture.md).
 
-Agent Listening runs a selective cascade around the raw audio: Tier 0 local pure-NumPy signal analysis on lossless PCM (stopping at zero model calls when identical, near-null, phase-only, or acoustically decidable), optional Tier 0.5 local neural-symbolic sidecar (`--sidecar`) with Conformal Risk Control (CRC), Tier 1 calibrated `gemini-decision-1` selection and claim verification, and Tier 2 `gemini-4-hydrogen` or OpenAI-compatible local probes (`--endpoint`) for open musical description and relational reasoning.
+## Why not prompt an audio LLM directly
 
-| Failure mode | Raw `gemini-api` CLI | `agent-listening` 2.2.0 |
+Direct audio-LLM prompts ingest low-bitrate mono streams (~16 Kbps, 32 tok/s), missing stereo image, narrowband resonance, subtle timing/pitch edits, phase-only re-renders, clip-order flips, and leaking confirmation bias from goals.
+
+| Failure mode | Raw audio LLM | `agent-listening` 2.2.0 |
 | --- | --- | --- |
 | Single-voice edit diagnosis (`change/H`, n=23) | ~13% (mono codec drops stereo, resonance, timing, pitch) | 100.0% (23/23), `d'=+3.50`, 0 FP |
 | Identical, `-100 dBFS`, phase-only, or misleading context | Pays latency and tokens, emits false `differs` claims | 0 calls, 0 FP, $0.00 (PCM and ERB/JND gate) |

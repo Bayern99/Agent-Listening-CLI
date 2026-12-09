@@ -2,17 +2,24 @@
 
 [English](README.md) | 中文
 
-Agent Listening 为作曲 Agent 生成带时间定位、经确定性核验的听觉证据。它将纯 `numpy` 与 `soundfile` 信号核验器、可选本地 Tier 0.5 神经符号侧车、`gemini-decision-1` 校准验证以及 [`gemini-api`](https://github.com/google-gemini/gemini-api-cli) 或本地 OpenAI 兼容端点组合成选择性级联管线。
+Agent Listening 是面向作曲与音频 Agent 的多层级听觉感知与核验 CLI。它将原始音频转化为带时间定位、双哈希绑定、经确定性校验的 [`agent-listening/evidence` v1](src/agent_listening/evidence-1.schema.json) JSON——既可纯本地 `$0` 运行，也可按共形风险控制（CRC）混合级联或全云端运行。核心 wheel 仅 111 KB（仅依赖 `numpy` 与 `soundfile`）。
 
-证据契约：[`src/agent_listening/evidence-1.schema.json`](src/agent_listening/evidence-1.schema.json)。
+## 分层架构
 
-## 为什么包裹而不直接调用 `gemini-api`
+| 层级 | 职责 |
+| --- | --- |
+| **Tier 0 · 无损 DSP** | 在原始 PCM 上运行纯 NumPy 心理声学分析（波形、1/12 倍频程谱、ERB/JND 掩蔽、立体声、STL 保护监测、分轨 `ddmin`），同音/近零/纯相位/声学可判定编辑 0 模型调用直接结束。 |
+| **Tier 0.5 · 本地神经符号侧车（`--sidecar`）** | 可选解耦 HTTP 侧车（`sidecar/`：Apache-2.0 20M 多乐器转写 + MIT 无 DBN 节拍追踪 + 连续谱峰律制物理），输出文化中立物理事件并由共形风险控制（CRC）门控。 |
+| **Tier 1 · 校准决策验证** | `gemini-decision-1` 零输出 token 选择性预测、有界原子断言验真、A/B 顺序对称检验、双通道 `--context` 纯文本剥离与 5 锚点 MUSHRA 盲检。 |
+| **Tier 2 · 生成式精听** | 信息增益门控探针与诊断变换（`RES`、`BAND`、`SIDE`、`SLOW`），处理开放式描述、关系推理与目标盲审 `review`——支持 `gemini-4-hydrogen`（`gemini-api`）或任意本地/局域网 OpenAI 兼容服务端（`--endpoint`）。 |
 
-`gemini-api` CLI 的音频输入走约 16 Kbps 单声道通道（32 tok/s）。直接提问无法可靠分辨立体声差异、窄带共振、细微时值与音高编辑、纯相位重渲染、音频顺序翻转以及目标泄漏带来的确认偏置。
+**执行预设（`--preset`）**：`local`（`$0`，配合 `--sidecar` 和/或 `--endpoint`）、`hybrid`（本地/侧车 + 云端 CRC 级联）、`cloud`（默认）、`max`（高思考预算）。完整设计与基准见 [docs/architecture.zh-CN.md](docs/architecture.zh-CN.md)。
 
-Agent Listening 在原始音频外层执行选择性级联：Tier 0 在本地无损 PCM 上运行纯 NumPy 心理声学分析（同音、近零差异、纯相位或声学可判定编辑以 0 次模型调用结束），可选 Tier 0.5 本地神经符号侧车（`--sidecar`）+ 共形风险控制（CRC），Tier 1 用 `gemini-decision-1` 做高置信选择与断言验真，Tier 2 用 `gemini-4-hydrogen` 或本地 OpenAI 兼容端点（`--endpoint`）处理开放式音乐描述与关系推理。
+## 为什么不直接问音频大模型
 
-| 典型失效场景 | 直调 `gemini-api` CLI | `agent-listening` 2.2.0 |
+直接给音频大模型喂音轨通常经过低码率单声道编码（约 16 Kbps、32 tok/s），会丢掉立体声场、窄带共振、细微时值/音高编辑，容易受片段顺序翻转影响，并因目标泄漏产生确认偏置。
+
+| 典型失效场景 | 直调音频大模型 | `agent-listening` 2.2.0 |
 | --- | --- | --- |
 | 单声部受控编辑诊断（`change/H`, n=23） | ~13%（单声道低码率抹平立体声、共振、时值与音高） | 100.0% (23/23)，`d'=+3.50`，0 误报 |
 | 同音、`-100 dBFS` 噪声、纯相位或误导上下文 | 照常耗时付费，容易误报差异 | 0 次调用、0 误报、$0.00（PCM 与 ERB/JND 门控） |
