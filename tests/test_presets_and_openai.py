@@ -352,6 +352,7 @@ def test_preset_hybrid_accepts_verified_local_and_escalates_on_verifier_reject(t
                 "loci": [{"clip": "A", "start": 0.0, "end": 1.5}],
                 "relation": "none",
                 "basis": "audio",
+                "evidence_source": "heard",
                 "confidence": "high",
             }
         ],
@@ -369,6 +370,7 @@ def test_preset_hybrid_accepts_verified_local_and_escalates_on_verifier_reject(t
                     "loci": [{"clip": "A", "start": 0.0, "end": 1.5}],
                     "relation": "none",
                     "basis": "audio",
+                    "evidence_source": "heard",
                     "confidence": "high",
                 }
             ],
@@ -527,3 +529,308 @@ def test_openai_falls_back_to_omitted_response_format_when_grammar_disabled(tmp_
         assert rep.payload == {"summary": "grammarless ok", "claims": []}
         chat_reqs = [r["body"] for r in srv.requests if r["path"] == "/v1/chat/completions"]
         assert "response_format" not in chat_reqs[-1]
+
+
+def test_openai_per_dimension_negotiation_attempts_dirty_usage_and_empty_ask(tmp_path: Path) -> None:
+    wav = _sine(tmp_path / "a.wav")
+    seen_pairs: list[tuple[str, str | None]] = []
+    scenario = {"mode": "schema-with-audio-url"}
+
+    class _H(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: object) -> None:
+            return
+
+        def do_POST(self) -> None:
+            n = int(self.headers.get("Content-Length") or 0)
+            body = json.loads(self.rfile.read(n).decode("utf-8"))
+            parts = body["messages"][1]["content"]
+            media = parts[0]["type"]
+            fmt = (body.get("response_format") or {}).get("type")
+            seen_pairs.append((media, fmt))
+            mode = scenario["mode"]
+            err_msg: str | None = None
+            if mode == "schema-with-audio-url":
+                if media == "input_audio":
+                    err_msg = "Unsupported content part input_audio."
+                elif fmt == "json_schema":
+                    err_msg = "response_format json_schema is not supported with audio_url content."
+            elif mode == "reverse":
+                if fmt == "json_schema":
+                    err_msg = "response_format json_schema is unsupported."
+                elif media == "input_audio":
+                    err_msg = "Unsupported content part input_audio."
+            elif mode == "schema-needs-audio-url":
+                if media == "input_audio" and fmt == "json_schema":
+                    err_msg = "response_format json_schema is not supported with input_audio content."
+                elif media == "input_audio":
+                    err_msg = "Unsupported content part input_audio."
+                elif fmt != "json_schema":
+                    err_msg = "response_format must be json_schema with audio_url content."
+            elif mode == "schema-with-image-url" and fmt == "json_schema":
+                err_msg = "response_format json_schema is not supported with image_url content."
+            elif mode in ("empty-ask", "partial-ask", "abstain-ask") and fmt == "json_schema":
+                err_msg = "response_format json_schema is unsupported."
+            if err_msg is not None:
+                data = json.dumps({"error": {"message": err_msg}}).encode("utf-8")
+                self.send_response(400)
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+                return
+            if mode == "empty-ask":
+                content: dict[str, Any] = {}
+            elif mode == "partial-ask":
+                content = {"summary": "Steady tone.", "claims": []}
+            elif mode == "abstain-ask":
+                content = {"summary": "Unclear.", "answer": "Cannot determine from the audio.", "claims": []}
+            else:
+                content = {"summary": "A steady tone.", "claims": []}
+            usage = (
+                {"prompt_tokens": "unknown", "completion_tokens": None}
+                if mode == "bad-usage"
+                else {"prompt_tokens": 25}
+            )
+            resp = {
+                "id": "cmpl-fixture",
+                "choices": [{"message": {"content": json.dumps(content)}}],
+                "usage": usage,
+            }
+            data = json.dumps(resp).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), _H)
+    thread = threading.Thread(target=srv.serve_forever, daemon=True)
+    thread.start()
+    try:
+        url = f"http://127.0.0.1:{srv.server_address[1]}"
+        env = _base_env(tmp_path, AGENT_LISTENING_DISABLE_DECISIONS="1")
+
+        # 1. input_audio -> audio_url -> json_object (3 real requests, attempts == 3)
+        p = _run_cli(
+            [
+                "hear",
+                str(wav),
+                "--preset",
+                "local",
+                "--endpoint",
+                url,
+                "--model",
+                "m",
+                "--visual-probe",
+                "never",
+            ],
+            env,
+        )
+        assert p.returncode == 0, p.stderr
+        ev = json.loads(p.stdout)
+        jsonschema.validate(ev, SCHEMA)
+        assert ev["status"] == "complete"
+        assert ev["producer"]["attempts"] == 3
+        assert seen_pairs == [
+            ("input_audio", "json_schema"),
+            ("audio_url", "json_schema"),
+            ("audio_url", "json_object"),
+        ]
+
+        # 2. Reverse order: json_schema rejected first, then input_audio rejected (3 requests, attempts == 3)
+        seen_pairs.clear()
+        scenario["mode"] = "reverse"
+        p_rev = _run_cli(
+            [
+                "hear",
+                str(wav),
+                "--preset",
+                "local",
+                "--endpoint",
+                url,
+                "--model",
+                "m",
+                "--visual-probe",
+                "never",
+            ],
+            env,
+        )
+        assert p_rev.returncode == 0, p_rev.stderr
+        ev_rev = json.loads(p_rev.stdout)
+        assert ev_rev["producer"]["attempts"] == 3
+        assert seen_pairs == [
+            ("input_audio", "json_schema"),
+            ("input_audio", "json_object"),
+            ("audio_url", "json_object"),
+        ]
+
+        seen_pairs.clear()
+        scenario["mode"] = "schema-needs-audio-url"
+        strict = _run_cli(
+            [
+                "hear",
+                str(wav),
+                "--preset",
+                "local",
+                "--endpoint",
+                url,
+                "--model",
+                "m",
+                "--visual-probe",
+                "never",
+            ],
+            env,
+        )
+        assert strict.returncode == 0, strict.stderr
+        assert json.loads(strict.stdout)["producer"]["attempts"] == 3
+        assert seen_pairs == [
+            ("input_audio", "json_schema"),
+            ("input_audio", "json_object"),
+            ("audio_url", "json_schema"),
+        ]
+
+        # 3. Grammar error naming image_url does NOT blame image; keeps visual probe
+        seen_pairs.clear()
+        scenario["mode"] = "schema-with-image-url"
+        p_img = _run_cli(
+            [
+                "hear",
+                str(wav),
+                "--preset",
+                "local",
+                "--endpoint",
+                url,
+                "--model",
+                "m",
+                "--visual-probe",
+                "always",
+            ],
+            env,
+        )
+        assert p_img.returncode == 0, p_img.stderr
+        ev_img = json.loads(p_img.stdout)
+        assert ev_img["producer"]["attempts"] == 2
+        assert "VISUAL_PROBE_ATTACHED" in ev_img["limitations"]
+
+        # 4. Dirty usage in OpenAI does not crash
+        seen_pairs.clear()
+        scenario["mode"] = "bad-usage"
+        p_bad_u = _run_cli(
+            [
+                "hear",
+                str(wav),
+                "--preset",
+                "local",
+                "--endpoint",
+                url,
+                "--model",
+                "m",
+                "--visual-probe",
+                "never",
+            ],
+            env,
+        )
+        assert p_bad_u.returncode == 0, p_bad_u.stderr
+        ev_bad_u = json.loads(p_bad_u.stdout)
+        jsonschema.validate(ev_bad_u, SCHEMA)
+        assert ev_bad_u["producer"]["usage"] == {
+            "input_tokens": 0,
+            "audio_tokens": 0,
+            "output_tokens": 0,
+            "thought_tokens": 0,
+        }
+
+        # 5. Empty ask {} fails cleanly (never pretends complete)
+        seen_pairs.clear()
+        scenario["mode"] = "empty-ask"
+        p_empty = _run_cli(
+            [
+                "ask",
+                str(wav),
+                "What is audible?",
+                "--preset",
+                "local",
+                "--endpoint",
+                url,
+                "--model",
+                "m",
+                "--visual-probe",
+                "never",
+            ],
+            env,
+        )
+        assert p_empty.returncode == 3
+        ev_empty = json.loads(p_empty.stdout)
+        jsonschema.validate(ev_empty, SCHEMA)
+        assert ev_empty["status"] == "failed"
+        assert ev_empty["answer"] is None
+        assert ev_empty["error"]["code"] == "PROVIDER_BAD_PAYLOAD"
+        assert ev_empty["producer"]["attempts"] == 2
+
+        # 6. Partial ask missing answer only -> partial (not complete)
+        scenario["mode"] = "partial-ask"
+        p_part = _run_cli(
+            [
+                "ask",
+                str(wav),
+                "What is audible?",
+                "--preset",
+                "local",
+                "--endpoint",
+                url,
+                "--model",
+                "m",
+                "--visual-probe",
+                "never",
+            ],
+            env,
+        )
+        assert p_part.returncode == 0
+        ev_part = json.loads(p_part.stdout)
+        jsonschema.validate(ev_part, SCHEMA)
+        assert ev_part["status"] == "partial"
+        assert ev_part["answer"] is None
+
+        # 7. Valid abstention ask -> complete
+        scenario["mode"] = "abstain-ask"
+        p_abs = _run_cli(
+            [
+                "ask",
+                str(wav),
+                "What is audible?",
+                "--preset",
+                "local",
+                "--endpoint",
+                url,
+                "--model",
+                "m",
+                "--visual-probe",
+                "never",
+            ],
+            env,
+        )
+        assert p_abs.returncode == 0
+        ev_abs = json.loads(p_abs.stdout)
+        jsonschema.validate(ev_abs, SCHEMA)
+        assert ev_abs["status"] == "complete"
+        assert ev_abs["answer"] == "Cannot determine from the audio."
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+    # 8. Dirty usage in Gemini mapper never crashes
+    assert gemini._map_usage(
+        {
+            "total_input_tokens": "unknown",
+            "total_output_tokens": {"bad": 1},
+            "total_thought_tokens": float("nan"),
+            "input_tokens_by_modality": [{"modality": "audio", "tokens": "n/a", "token_count": "12"}],
+        }
+    ) == {"input_tokens": 0, "audio_tokens": 12, "output_tokens": 0, "thought_tokens": 0}
+
+    # 9. Invalid endpoint / sidecar URLs give friendly exit 2
+    env_u = _base_env(tmp_path)
+    p_doc = _run_cli(["doctor", "--endpoint", "localhost:8000"], env_u)
+    assert p_doc.returncode == 2
+    assert "http://" in json.loads(p_doc.stderr)["error"]
+    p_sc = _run_cli(["hear", str(wav), "--preset", "local", "--sidecar", "localhost:8001"], env_u)
+    assert p_sc.returncode == 2
+    assert "http://" in json.loads(p_sc.stderr)["error"]

@@ -282,7 +282,7 @@ def test_apply_order_check():
     c1 = evidence.make_claim(
         id="c0",
         origin="model",
-        text="t",
+        text="B is brighter than A",
         aspect="timbre",
         scale="event",
         loci=[Locus("A", 5.0, 6.0)],
@@ -293,7 +293,7 @@ def test_apply_order_check():
     c2 = evidence.make_claim(
         id="k0",
         origin="model",
-        text="t",
+        text="A is duller than B",
         aspect="timbre",
         scale="event",
         loci=[Locus("A", 5.5, 6.5)],
@@ -307,6 +307,32 @@ def test_apply_order_check():
     assert second[0].checks[-1].result == "pass"
     first2, _ = evidence.apply_order_check([c1], [])
     assert first2[0].checks[-1].result == "fail"
+    # Directionless texts cannot earn a verified directional pass.
+    u1 = evidence.make_claim(
+        id="u0",
+        origin="model",
+        text="t",
+        aspect="timbre",
+        scale="event",
+        loci=[Locus("A", 5.0, 6.0)],
+        relation="differs",
+        basis="audio",
+        confidence="low",
+    )
+    u2 = evidence.make_claim(
+        id="uk0",
+        origin="model",
+        text="t",
+        aspect="timbre",
+        scale="event",
+        loci=[Locus("A", 5.5, 6.5)],
+        relation="differs",
+        basis="audio",
+        confidence="low",
+    )
+    uf, us = evidence.apply_order_check([u1], [u2])
+    assert uf[0].checks[-1].result == "n/a"
+    assert us[0].checks[-1].result == "n/a"
 
 
 def test_evidence_roundtrip():
@@ -742,14 +768,14 @@ def test_apply_difference_check_coverage_requirement():
 
 
 def test_apply_order_check_mismatch_and_details():
-    def claim(cid, aspect, inp="A", start=1.0, end=2.0):
+    def claim(cid, aspect, inp="A", start=1.0, end=2.0, text="B is higher pitch than A", voice=None):
         return evidence.make_claim(
             id=cid,
             origin="model",
-            text="t",
+            text=text,
             aspect=aspect,
             scale="event",
-            loci=[Locus(inp, start, end)],
+            loci=[Locus(inp, start, end, voice=voice)],
             relation="differs",
             basis="audio",
             confidence="low",
@@ -766,6 +792,23 @@ def test_apply_order_check_mismatch_and_details():
     # same aspect but locus on a different input does not match
     first, _ = evidence.apply_order_check([claim("c0", "pitch", "A")], [claim("k0", "pitch", "B")])
     assert first[0].checks[-1].result == "fail"
+    # directionless / unparseable claims receive n/a, never pass
+    df, ds = evidence.apply_order_check(
+        [claim("c0", "pitch", text="pitch differs")], [claim("k0", "pitch", text="pitch differs")]
+    )
+    assert df[0].checks[-1].result == "n/a"
+    assert ds[0].checks[-1].result == "n/a"
+    assert df[0].checks[-1].detail == "time and aspect match in counterbalanced run; direction unchecked"
+    # explicit conflicting voices fail
+    vf, _ = evidence.apply_order_check(
+        [claim("c0", "pitch", voice="bass")], [claim("k0", "pitch", voice="soprano")]
+    )
+    assert vf[0].checks[-1].result == "fail"
+    # compatible voices pass
+    vf2, _ = evidence.apply_order_check(
+        [claim("c0", "pitch", voice="bass")], [claim("k0", "pitch", voice="low bass")]
+    )
+    assert vf2[0].checks[-1].result == "pass"
 
 
 def test_to_json_float_rounding_and_voice_omission():
@@ -1549,3 +1592,1010 @@ def test_evaluate_multi_anchor_mushra_pass_fail_and_null_rate():
     assert ok_fail is False
     assert p_fail == pytest.approx(0.0025, abs=1e-6)
     assert "1/2" in d_fail
+
+
+def test_apply_hearing_provenance_maps_structured_source_onto_basis():
+    def item(source: object, basis: str = "audio") -> dict[str, object]:
+        raw: dict[str, object] = {
+            "text": f"t {source}",
+            "aspect": "pitch",
+            "scale": "event",
+            "loci": [{"clip": "A", "start": 0.0, "end": 1.0}],
+            "relation": "none",
+            "basis": basis,
+            "confidence": "low",
+        }
+        if source is not None:
+            raw["evidence_source"] = source
+        return raw
+
+    payload = {
+        "claims": [
+            item("heard"),
+            item("heard+seen", "context"),
+            item("seen-only"),
+            item("text-only", "audio+context"),
+            item("unknown"),
+            item(None),
+            item(None, "context"),
+            item("heard", "audio+context"),
+            item(7),
+        ]
+    }
+    claims, _ = evidence.claims_from_model(payload, {"A": _clip()}, id_prefix="f1_")
+    measured = evidence.make_claim(
+        id="f1_99",
+        origin="measurement",
+        text="m",
+        aspect="pitch",
+        scale="event",
+        loci=[Locus("A", 0.0, 1.0)],
+        relation=None,
+        basis="audio",
+        confidence="high",
+    )
+    out = evidence.apply_hearing_provenance((*claims, measured), payload, id_prefix="f1_")
+    assert [(c.id, c.basis) for c in out.claims] == [
+        ("f1_0", "audio"),
+        ("f1_1", "audio+context"),
+        ("f1_3", "context"),
+        ("f1_6", "context"),
+        ("f1_7", "audio+context"),
+        ("f1_99", "audio"),
+    ]
+    assert (out.seen_only, out.unconfirmed) == (1, 3)
+    assert all(c.status == o.status for c in out.claims for o in claims if o.id == c.id)
+    wrong_prefix = evidence.apply_hearing_provenance(claims[:1], payload, id_prefix="c")
+    assert (wrong_prefix.claims, wrong_prefix.unconfirmed) == ((), 1)
+    no_payload = evidence.apply_hearing_provenance(claims[:2], None, id_prefix="f1_")
+    assert [c.id for c in no_payload.claims] == ["f1_1"] and no_payload.unconfirmed == 1
+    short = evidence.apply_hearing_provenance(claims[:1], {"claims": []}, id_prefix="f1_")
+    assert short.unconfirmed == 1
+
+
+def test_apply_hearing_provenance_default_prefix_order_and_counts():
+    def item(source: str) -> dict[str, object]:
+        return {
+            "text": source,
+            "aspect": "pitch",
+            "scale": "event",
+            "loci": [{"clip": "A", "start": 0.0, "end": 1.0}],
+            "relation": "none",
+            "basis": "audio",
+            "confidence": "low",
+            "evidence_source": source,
+        }
+
+    payload = {"claims": [item("seen-only"), item("seen-only"), item("heard")]}
+    claims, _ = evidence.claims_from_model(payload, {"A": _clip()})
+    measured = evidence.make_claim(
+        id="m0",
+        origin="measurement",
+        text="m",
+        aspect="pitch",
+        scale="event",
+        loci=[Locus("A", 0.0, 1.0)],
+        relation=None,
+        basis="audio",
+        confidence="high",
+    )
+    out = evidence.apply_hearing_provenance((measured, *claims), payload)
+    assert [c.id for c in out.claims] == ["m0", "c2"]
+    assert out.seen_only == 2 and out.unconfirmed == 0
+
+
+def test_apply_difference_check_unavailable_leaves_claims_unchecked():
+    differs = evidence.make_claim(
+        id="c0",
+        origin="model",
+        text="B is louder than A",
+        aspect="dynamics",
+        scale="phrase",
+        loci=[Locus("A", 1.0, 2.0)],
+        relation="differs",
+        basis="audio",
+        confidence="high",
+    )
+    same = evidence.make_claim(
+        id="c1",
+        origin="model",
+        text="Level is unchanged",
+        aspect="dynamics",
+        scale="phrase",
+        loci=[Locus("A", 1.0, 2.0)],
+        relation="unchanged",
+        basis="audio",
+        confidence="high",
+    )
+    other = evidence.make_claim(
+        id="c2",
+        origin="model",
+        text="Steady sine",
+        aspect="timbre",
+        scale="phrase",
+        loci=[Locus("A", 1.0, 2.0)],
+        relation=None,
+        basis="audio",
+        confidence="high",
+    )
+    out = evidence.apply_difference_check(
+        [differs, same, other],
+        regions={},
+        global_change=False,
+        measurement_id="m2",
+        available=False,
+        unavailable_reason="sample rates differ (48000 vs 16000)",
+    )
+    assert out[0].status == "unchecked" and out[0].checks[-1].result == "n/a"
+    assert "sample rates differ (48000 vs 16000)" in out[0].checks[-1].detail
+    assert out[1].status == "unchecked" and out[1].checks[-1].result == "n/a"
+    assert out[2].checks == ()
+
+    out_no_reason = evidence.apply_difference_check(
+        [differs], regions={}, global_change=False, measurement_id="m2", available=False
+    )
+    assert out_no_reason[0].checks[-1].detail == "signal-difference unavailable"
+
+
+@pytest.mark.parametrize(
+    ("text1", "text2", "aspect", "expected"),
+    [
+        ("B is louder than A", "B is quieter than A", "dynamics", "fail"),
+        ("B is louder than A", "A is louder than B", "dynamics", "fail"),
+        ("B is louder than A", "A is quieter than B", "dynamics", "pass"),
+        ("B 比 A 更响", "B 比 A 更轻", "dynamics", "fail"),
+        ("A 比 B 更响", "B 比 A 更响", "dynamics", "fail"),
+        ("B 比 A 更响", "A 比 B 更轻", "dynamics", "pass"),
+        ("A 更响", "B 更响", "dynamics", "fail"),
+        ("B 更响", "In B, level is raised", "dynamics", "pass"),
+        ("from A to B louder", "from B to A louder", "dynamics", "fail"),
+        ("from A to B louder", "from A to B stronger", "dynamics", "pass"),
+        ("B is not louder than A", "B is louder than A", "dynamics", "fail"),
+        ("A louder passage", "B is louder than A", "dynamics", "pass"),
+        ("sharper attack in B", "softer attack in B", "articulation", "fail"),
+        ("sharper attack in B", "harder attack in B", "articulation", "pass"),
+        ("B is higher pitch than A", "B is lower pitch than A", "pitch", "fail"),
+        ("B is brighter than A", "B is duller than A", "timbre", "fail"),
+        ("B is faster than A", "B is slower than A", "rhythm", "fail"),
+        ("B is wider than A", "B is narrower than A", "space", "fail"),
+        ("Voice added in B", "Voice removed in B", "texture", "fail"),
+        ("Level changed +6.0 dB", "Level changed -6.0 dB", "dynamics", "fail"),
+        ("Level changed +6.0 dB", "Level changed +5.5 dB", "dynamics", "pass"),
+        ("B gets louder then quieter", "B gets louder", "dynamics", "n/a"),
+        ("B differs from A", "A differs from B", "dynamics", "n/a"),
+        ("higher register voice changed", "lower register voice changed", "pitch", "n/a"),
+    ],
+)
+def test_apply_order_check_directions_languages_and_swaps(text1, text2, aspect, expected):
+    def mk(cid: str, txt: str) -> evidence.Claim:
+        return evidence.make_claim(
+            id=cid,
+            origin="model",
+            text=txt,
+            aspect=aspect,
+            scale="phrase",
+            loci=[Locus("A", 1.0, 2.0), Locus("B", 1.0, 2.0)],
+            relation="differs",
+            basis="audio",
+            confidence="high",
+        )
+
+    f1, f2 = evidence.apply_order_check([mk("c0", text1)], [mk("k0", text2)])
+    assert f1[0].checks[-1].result == expected
+    assert f2[0].checks[-1].result == expected
+    if expected == "fail":
+        assert f1[0].checks[-1].detail == "counterbalanced run states opposite direction"
+
+
+def test_apply_order_check_second_inverted_for_deterministic_symmetry():
+    c_ab = evidence.make_claim(
+        id="m0",
+        origin="measurement",
+        text="Uniform loudness / dynamics change (+6.0 dB louder across all bands) (1.00-2.00 s).",
+        aspect="dynamics",
+        scale="event",
+        loci=[Locus("A", 1.0, 2.0), Locus("B", 1.0, 2.0)],
+        relation="differs",
+        basis="audio",
+        confidence="high",
+    )
+    c_ba = evidence.make_claim(
+        id="mk0",
+        origin="measurement",
+        text="Uniform loudness / dynamics change (-6.0 dB quieter across all bands) (1.00-2.00 s).",
+        aspect="dynamics",
+        scale="event",
+        loci=[Locus("B", 1.0, 2.0), Locus("A", 1.0, 2.0)],
+        relation="differs",
+        basis="audio",
+        confidence="high",
+    )
+    f1, f2 = evidence.apply_order_check([c_ab], [c_ba], second_inverted=True)
+    assert f1[0].checks[-1].result == "pass"
+    assert f2[0].checks[-1].result == "pass"
+
+
+def test_apply_atomic_checks_missing_or_nan_score_stays_unchecked():
+    c0 = evidence.make_claim(
+        id="c0",
+        origin="model",
+        text="Middle note gets louder",
+        aspect="dynamics",
+        scale="phrase",
+        loci=[Locus("A", 1.0, 2.0)],
+        relation=None,
+        basis="audio",
+        confidence="low",
+    )
+    updated, notes = evidence.apply_atomic_checks([c0], {"c0": {}})
+    assert notes == ()
+    assert updated[0].confidence == "low"
+    assert updated[0].status == "unchecked"
+    assert updated[0].checks[-1].name == evidence.ATOMIC_CHECK
+    assert updated[0].checks[-1].result == "n/a"
+    assert updated[0].checks[-1].detail == "decision-1 p_audio unavailable"
+
+    updated_nan, _ = evidence.apply_atomic_checks([c0], {"c0": {"p_audio": float("nan")}})
+    assert updated_nan[0].checks[-1].result == "n/a"
+    assert updated_nan[0].confidence == "low"
+
+
+def test_submillisecond_focus_and_transport_roundtrip_strict():
+    h = "a" * 64
+    ev = evidence.Evidence(
+        schema=evidence.SCHEMA,
+        version=evidence.VERSION,
+        task="hear",
+        status="partial",
+        tool=evidence.Tool("agent-listening", "2.2.0"),
+        created_at="2026-12-10T00:00:00+00:00",
+        inputs=(
+            evidence.Input(
+                label="A",
+                role="subject",
+                path="/tmp/t.wav",
+                sha256=h,
+                pcm_sha256=h,
+                format=evidence.AudioFormat("WAV", "PCM_16", 48000, 1, 20, 0.0004166667),
+            ),
+        ),
+        context=(),
+        brief=None,
+        request=evidence.Request(
+            question=None,
+            focus=evidence.Focus(0.1, 0.1004),
+            measures=(),
+            counterbalance=False,
+        ),
+        transport=(
+            evidence.Transport(
+                input="A",
+                path="/tmp/t.mp3",
+                sha256=h,
+                operation="excerpt",
+                offset_s=0.1002,
+                duration_s=0.0004166667,
+                sample_rate=16000,
+                channels=1,
+            ),
+        ),
+        measurements=(),
+        claims=(
+            evidence.make_claim(
+                id="c0",
+                origin="model",
+                text="brief click",
+                aspect="articulation",
+                scale="event",
+                loci=[Locus("A", 0.1, 0.1004)],
+                relation=None,
+                basis="audio",
+                confidence="high",
+            ),
+        ),
+        assessments=(),
+        answer=None,
+        summary="",
+        producer=None,
+        limitations=(),
+        error=None,
+    )
+    blob = evidence.to_json(ev)
+    assert blob["request"]["focus"]["end"] > blob["request"]["focus"]["start"]
+    assert blob["request"]["focus"] == {"start": 0.1, "end": 0.1004}
+    assert blob["transport"][0]["duration_s"] > 0.0
+    assert blob["transport"][0]["offset_s"] == 0.1002
+    assert blob["inputs"][0]["format"]["duration_s"] > 0.0
+    assert blob["claims"][0]["loci"][0]["end"] > blob["claims"][0]["loci"][0]["start"]
+    restored = evidence.from_json(blob)
+    assert restored.request.focus == evidence.Focus(0.1, 0.1004)
+    assert restored.transport[0].duration_s > 0.0
+    # Extreme tiny positive floats and equal spans stay safe.
+    assert evidence._round_positive(0.0) == 0.0
+    assert evidence._round_positive(1e-12) == 1e-12
+    assert evidence._round_strict_span(1.0, 1.0) == (1.0, 1.0)
+    assert evidence._round_strict_span(1.0, 1.0 + 1e-12) == (1.0, 1.0 + 1e-12)
+
+
+@pytest.mark.parametrize(
+    ("text1", "text2", "aspect", "exp1", "exp2", "detail_sub"),
+    [
+        ("B比A更响。", "A比B更轻。", "dynamics", "pass", "pass", "matching differs-claim"),
+        ("B比A更响。", "B比A更轻。", "dynamics", "fail", "fail", "opposite direction"),
+        ("与B相比\uff0cA的表现更响。", "B比A更轻。", "dynamics", "pass", "pass", "matching differs-claim"),
+        ("与B相比\uff0cA的表现更响。", "B比A更响。", "dynamics", "fail", "fail", "opposite direction"),
+        ("与A相比\uff0cB的表现更响。", "B比A更响。", "dynamics", "pass", "pass", "matching differs-claim"),
+        ("从A到B变响", "从B到A变响", "dynamics", "fail", "fail", "opposite direction"),
+        ("B->A更响", "A->B更轻", "dynamics", "pass", "pass", "matching differs-claim"),
+        (
+            "Clip B is brighter and its pitch is higher than clip A.",
+            "Clip B is darker but its pitch is higher than clip A.",
+            "pitch",
+            "fail",
+            "fail",
+            "opposite direction",
+        ),
+        (
+            "Clip B is brighter and its pitch is higher than clip A.",
+            "Clip B is brighter and its pitch is higher than clip A.",
+            "pitch",
+            "pass",
+            "pass",
+            "matching differs-claim",
+        ),
+        (
+            "Clip B is brighter and its pitch is higher than clip A.",
+            "Clip B has higher pitch than clip A.",
+            "pitch",
+            "n/a",
+            "pass",
+            "direction unchecked",
+        ),
+        (
+            "Clip B is brighter than clip A, but clip A is louder than clip B.",
+            "Clip B is brighter than clip A, while clip B is quieter than clip A.",
+            "timbre",
+            "pass",
+            "pass",
+            "matching differs-claim",
+        ),
+        (
+            "In B the clarinet is panned left.",
+            "In B the clarinet is drier.",
+            "space",
+            "fail",
+            "fail",
+            "different physical dimension",
+        ),
+        (
+            "In B the clarinet is panned left.",
+            "In B the clarinet is shifted to the left.",
+            "space",
+            "pass",
+            "pass",
+            "matching differs-claim",
+        ),
+        (
+            "In B the clarinet is panned left.",
+            "In B the clarinet is panned right.",
+            "space",
+            "fail",
+            "fail",
+            "opposite direction",
+        ),
+        (
+            "In B the clarinet is drier.",
+            "In B the clarinet has less reverb.",
+            "space",
+            "pass",
+            "pass",
+            "matching differs-claim",
+        ),
+        (
+            "In B the clarinet is wider.",
+            "In B the clarinet is drier.",
+            "space",
+            "fail",
+            "fail",
+            "different physical dimension",
+        ),
+        (
+            "The clarinet enters earlier in B than in A.",
+            "The clarinet enters later in B than in A.",
+            "rhythm",
+            "fail",
+            "fail",
+            "opposite direction",
+        ),
+        (
+            "The clarinet enters earlier in A than in B.",
+            "The clarinet enters later in B than in A.",
+            "rhythm",
+            "pass",
+            "pass",
+            "matching differs-claim",
+        ),
+        (
+            "B is louder than A by +3 dB.",
+            "B is louder than A by +15 dB.",
+            "dynamics",
+            "fail",
+            "fail",
+            "incompatible magnitude",
+        ),
+        (
+            "B is louder than A by +3 dB.",
+            "B is louder than A by +5 dB.",
+            "dynamics",
+            "pass",
+            "pass",
+            "matching differs-claim",
+        ),
+        (
+            "Pitch shifted +10 cents",
+            "Pitch shifted +90 cents",
+            "pitch",
+            "fail",
+            "fail",
+            "incompatible magnitude",
+        ),
+        (
+            "Pitch shifted +1 st",
+            "Pitch shifted +6 st",
+            "pitch",
+            "fail",
+            "fail",
+            "incompatible magnitude",
+        ),
+        (
+            "Delayed +10 ms",
+            "Delayed +120 ms",
+            "rhythm",
+            "fail",
+            "fail",
+            "incompatible magnitude",
+        ),
+        (
+            "Shifted +5 Hz",
+            "Shifted +80 Hz",
+            "pitch",
+            "fail",
+            "fail",
+            "incompatible magnitude",
+        ),
+        (
+            "Level changed +6.0 dB",
+            "B is louder than A.",
+            "dynamics",
+            "pass",
+            "pass",
+            "matching differs-claim",
+        ),
+        ("Level changed +6.0 dB", "B is quieter than A.", "dynamics", "fail", "fail", "opposite direction"),
+        ("B is louder than A.", "Level changed -6.0 dB", "dynamics", "fail", "fail", "opposite direction"),
+        (
+            "B is louder than A.",
+            "Level changed +6.0 dB",
+            "dynamics",
+            "pass",
+            "pass",
+            "matching differs-claim",
+        ),
+        ("Level changed +0.0 dB", "Level changed +0.0 dB", "dynamics", "n/a", "n/a", "direction unchecked"),
+        (
+            "Level changed +3 dB then -3 dB",
+            "Level changed +3 dB",
+            "dynamics",
+            "n/a",
+            "n/a",
+            "direction unchecked",
+        ),
+        ("B is louder than A.", "B is not quieter than A.", "dynamics", "n/a", "n/a", "direction unchecked"),
+        (
+            "B is not louder than A.",
+            "B is not louder than A.",
+            "dynamics",
+            "n/a",
+            "n/a",
+            "direction unchecked",
+        ),
+        ("B is not +6 dB", "B is +6 dB", "dynamics", "fail", "fail", "opposite direction"),
+        ("B is not +6 dB", "B is not +6 dB", "dynamics", "n/a", "n/a", "direction unchecked"),
+        ("Level changed +6 dB", "B is not louder than A.", "dynamics", "fail", "fail", "opposite direction"),
+        ("B is not louder than A.", "Level changed +6 dB", "dynamics", "fail", "fail", "opposite direction"),
+    ],
+)
+def test_apply_order_check_bilingual_compound_spatial_magnitude_and_denial(
+    text1, text2, aspect, exp1, exp2, detail_sub
+):
+    def mk(cid: str, txt: str) -> evidence.Claim:
+        return evidence.make_claim(
+            id=cid,
+            origin="model",
+            text=txt,
+            aspect=aspect,
+            scale="phrase",
+            loci=[Locus("A", 1.0, 2.0), Locus("B", 1.0, 2.0)],
+            relation="differs",
+            basis="audio",
+            confidence="high",
+        )
+
+    f1, f2 = evidence.apply_order_check([mk("c0", text1)], [mk("k0", text2)])
+    assert f1[0].checks[-1].result == exp1
+    assert f2[0].checks[-1].result == exp2
+    assert detail_sub in f1[0].checks[-1].detail
+
+
+def test_apply_order_check_intra_run_contradiction_and_explicit_identity_no_flip():
+    def mk(cid: str, txt: str, aspect: str = "dynamics", loci: list[Locus] | None = None) -> evidence.Claim:
+        return evidence.make_claim(
+            id=cid,
+            origin="model",
+            text=txt,
+            aspect=aspect,
+            scale="phrase",
+            loci=loci or [Locus("A", 1.0, 2.0), Locus("B", 1.0, 2.0)],
+            relation="differs",
+            basis="audio",
+            confidence="high",
+        )
+
+    # Contradiction hidden inside a group fails all three claims
+    f1, f2 = evidence.apply_order_check(
+        [mk("c0", "B is louder than A.")],
+        [mk("k0", "B is louder than A."), mk("k1", "B is quieter than A.")],
+    )
+    assert f1[0].checks[-1].result == "fail"
+    assert f2[0].checks[-1].result == "fail"
+    assert f2[1].checks[-1].result == "fail"
+
+    # Intra-run magnitude contradiction fails all claims
+    fm1, fm2 = evidence.apply_order_check(
+        [mk("c0", "B is louder than A by +3 dB.")],
+        [mk("k0", "B is louder than A by +3 dB."), mk("k1", "B is louder than A by +15 dB.")],
+    )
+    assert fm1[0].checks[-1].result == "fail"
+    assert fm2[0].checks[-1].result == "fail"
+    assert fm2[1].checks[-1].result == "fail"
+
+    # Real-identity "Audio present only in B" is not flipped by second_inverted=True
+    tail_a = mk("m0", "Audio present only in B (5.00-5.50 s).", "form", [Locus("B", 5.0, 5.5)])
+    tail_b = mk("mk0", "Audio present only in B (5.00-5.50 s).", "form", [Locus("B", 5.0, 5.5)])
+    tf1, tf2 = evidence.apply_order_check([tail_a], [tail_b], second_inverted=True)
+    assert tf1[0].checks[-1].result == "pass"
+    assert tf2[0].checks[-1].result == "pass"
+
+    # Extract text dimensions merges compatible assertion + denial cleanly
+    dims, amb = evidence.extract_text_dimensions(
+        "gentle gradual swell onset without a hard strike", include_absolute=True
+    )
+    assert dims == {"attack": (-1, False)}
+    assert amb == frozenset()
+    dims_amb, amb2 = evidence.extract_text_dimensions("B gets louder then quieter")
+    assert dims_amb == {} and "loudness" in amb2
+
+
+def test_apply_measurement_order_check_owner_timebase_and_signed_metrics():
+    def mk(
+        cid: str,
+        txt: str,
+        aspect: str,
+        loci: list[Locus],
+        relation: str | None = "differs",
+    ) -> evidence.Claim:
+        return evidence.make_claim(
+            id=cid,
+            origin="measurement",
+            text=txt,
+            aspect=aspect,
+            scale="event",
+            loci=loci,
+            relation=relation,
+            basis="audio",
+            confidence="high",
+        )
+
+    # 1. B-only tail matches in A->B and B->A without flipping owner
+    c_tail = mk("m0", "Audio present only in B (5.00-5.50 s).", "form", [Locus("B", 5.0, 5.5)])
+    k_tail = mk("mk0", "Audio present only in B (5.00-5.50 s).", "form", [Locus("B", 5.0, 5.5)])
+    d_tail_b = {
+        "aspect": "form",
+        "change_kind": "duration-tail",
+        "metrics": {"only_in": "B", "position": "tail", "time_base": "B"},
+    }
+    f1, f2 = evidence.apply_measurement_order_check(
+        [c_tail],
+        [k_tail],
+        first_diagnoses={"m0": d_tail_b},
+        second_diagnoses={"mk0": d_tail_b},
+    )
+    assert f1[0].checks[-1].result == "pass"
+    assert f2[0].checks[-1].result == "pass"
+
+    # 2. A-only head matches when both refer to owner A at head (with change_kind fallback for position)
+    c_head = mk("m0", "Audio present only in A (0.00-0.50 s).", "form", [Locus("A", 0.0, 0.5)])
+    k_head = mk("mk0", "Audio present only in A (0.00-0.50 s).", "form", [Locus("A", 0.0, 0.5)])
+    d_head_a = {"aspect": "form", "change_kind": "duration-head", "metrics": {"only_in": "A"}}
+    hf1, hf2 = evidence.apply_measurement_order_check(
+        [c_head],
+        [k_head],
+        first_diagnoses={"m0": d_head_a},
+        second_diagnoses={"mk0": d_head_a},
+    )
+    assert hf1[0].checks[-1].result == "pass"
+    assert hf2[0].checks[-1].result == "pass"
+
+    # 3. Negative: opposite owner at same position fails; head vs tail fails; only_in vs shared fails
+    c_tail_a = mk("mk0", "Audio present only in A (5.00-5.50 s).", "form", [Locus("A", 5.0, 5.5)])
+    d_tail_a = {"aspect": "form", "change_kind": "duration-tail", "metrics": {"only_in": "A"}}
+    of1, of2 = evidence.apply_measurement_order_check(
+        [c_tail],
+        [c_tail_a],
+        first_diagnoses={"m0": d_tail_b},
+        second_diagnoses={"mk0": d_tail_a},
+    )
+    assert of1[0].checks[-1].result == "fail" and "opposite direction" in of1[0].checks[-1].detail
+    assert of2[0].checks[-1].result == "fail"
+
+    c_head_b = mk("mk0", "Audio present only in B (0.00-0.50 s).", "form", [Locus("B", 0.0, 0.5)])
+    d_head_b = {"aspect": "form", "change_kind": "duration-head", "metrics": {"only_in": "B"}}
+    ht1, _ = evidence.apply_measurement_order_check(
+        [c_tail],
+        [c_head_b],
+        first_diagnoses={"m0": d_tail_b},
+        second_diagnoses={"mk0": d_head_b},
+    )
+    assert ht1[0].checks[-1].result == "fail"
+
+    shared_c = mk("mk0", "Change", "form", [Locus("A", 5.0, 5.5), Locus("B", 5.0, 5.5)])
+    sh1, _ = evidence.apply_measurement_order_check(
+        [c_tail],
+        [shared_c],
+        first_diagnoses={"m0": d_tail_b},
+        second_diagnoses={"mk0": {"aspect": "form", "change_kind": "content"}},
+    )
+    assert sh1[0].checks[-1].result == "fail"
+
+    # 4. Signed metrics across all change kinds: reversed sign passes, same sign fails
+    loci_ab = [Locus("A", 1.0, 2.0), Locus("B", 1.0, 2.0)]
+    loci_ba = [Locus("B", 1.0, 2.0), Locus("A", 1.0, 2.0)]
+    signed_cases = [
+        ("dynamics", "dynamics", {"dl_mean": 6.0}, {"dl_mean": -6.0}, {"dl_mean": 6.0}),
+        ("dynamics", "dynamics", {"rms_db": 5.0}, {"rms_db": -5.0}, {"rms_db": 5.0}),
+        ("dynamics", "balance", {"rms_db": 4.0}, {"rms_db": -4.0}, {"rms_db": 4.0}),
+        ("pitch", "pitch", {"pitch_cents": 50.0}, {"pitch_cents": -50.0}, {"pitch_cents": 50.0}),
+        ("timbre", "resonance", {"peak_ddb": 8.0, "rms_db": 1.0}, {"peak_ddb": -8.0}, {"peak_ddb": 8.0}),
+        ("timbre", "resonance", {"peak_ddb": 0.1, "rms_db": 3.0}, {"rms_db": -3.0}, {"rms_db": 3.0}),
+        ("articulation", "attack", {"rise_diff_db": 4.0}, {"rise_diff_db": -4.0}, {"rise_diff_db": 4.0}),
+        ("articulation", "articulation", {"rms_db": -3.0}, {"rms_db": 3.0}, {"rms_db": -3.0}),
+    ]
+    for aspect, kind, m_fwd, m_rev_ok, m_rev_bad in signed_cases:
+        c1 = mk("m0", f"{kind} fwd", aspect, loci_ab)
+        c2 = mk("mk0", f"{kind} rev", aspect, loci_ba)
+        ok1, ok2 = evidence.apply_measurement_order_check(
+            [c1],
+            [c2],
+            first_diagnoses={"m0": {"aspect": aspect, "change_kind": kind, "metrics": m_fwd}},
+            second_diagnoses={"mk0": {"aspect": aspect, "change_kind": kind, "metrics": m_rev_ok}},
+        )
+        assert ok1[0].checks[-1].result == "pass", (aspect, kind)
+        assert ok2[0].checks[-1].result == "pass", (aspect, kind)
+        bad1, _ = evidence.apply_measurement_order_check(
+            [c1],
+            [c2],
+            first_diagnoses={"m0": {"aspect": aspect, "change_kind": kind, "metrics": m_fwd}},
+            second_diagnoses={"mk0": {"aspect": aspect, "change_kind": kind, "metrics": m_rev_bad}},
+        )
+        assert bad1[0].checks[-1].result == "fail", (aspect, kind)
+
+    # 5. entry <-> mute, time-varying-dynamics, channel-layout, fused orig_aspect, unsigned, non-differs
+    e1, e2 = evidence.apply_measurement_order_check(
+        [mk("m0", "Voice entered", "texture", loci_ab)],
+        [mk("mk0", "Voice muted", "texture", loci_ba)],
+        first_diagnoses={"m0": {"aspect": "texture", "change_kind": "entry"}},
+        second_diagnoses={"mk0": {"aspect": "texture", "change_kind": "mute"}},
+    )
+    assert e1[0].checks[-1].result == "pass" and e2[0].checks[-1].result == "pass"
+
+    tv_ok, _ = evidence.apply_measurement_order_check(
+        [mk("m0", "TV", "dynamics", loci_ab)],
+        [mk("mk0", "TV", "dynamics", loci_ba)],
+        first_diagnoses={
+            "m0": {
+                "aspect": "dynamics",
+                "change_kind": "time-varying-dynamics",
+                "metrics": {"rms_db_min": -2.0, "rms_db_max": 5.0},
+            }
+        },
+        second_diagnoses={
+            "mk0": {
+                "aspect": "dynamics",
+                "change_kind": "time-varying-dynamics",
+                "metrics": {"rms_db_min": -5.0, "rms_db_max": 2.0},
+            }
+        },
+    )
+    assert tv_ok[0].checks[-1].result == "pass"
+    tv_bad, _ = evidence.apply_measurement_order_check(
+        [mk("m0", "TV", "dynamics", loci_ab)],
+        [mk("mk0", "TV", "dynamics", loci_ba)],
+        first_diagnoses={
+            "m0": {
+                "aspect": "dynamics",
+                "change_kind": "time-varying-dynamics",
+                "metrics": {"rms_db_min": 2.0, "rms_db_max": 5.0},
+            }
+        },
+        second_diagnoses={
+            "mk0": {
+                "aspect": "dynamics",
+                "change_kind": "time-varying-dynamics",
+                "metrics": {"rms_db_min": 2.0, "rms_db_max": 5.0},
+            }
+        },
+    )
+    assert tv_bad[0].checks[-1].result == "fail"
+
+    cl_ok, _ = evidence.apply_measurement_order_check(
+        [mk("m0", "layout", "space", loci_ab)],
+        [mk("mk0", "layout", "space", loci_ba)],
+        first_diagnoses={
+            "m0": {
+                "aspect": "space",
+                "change_kind": "channel-layout",
+                "metrics": {"extra_channel_owner": "B"},
+            }
+        },
+        second_diagnoses={
+            "mk0": {
+                "aspect": "space",
+                "change_kind": "channel-layout",
+                "metrics": {"extra_channel_owner": "A"},
+            }
+        },
+    )
+    assert cl_ok[0].checks[-1].result == "pass"
+    cl_bad, _ = evidence.apply_measurement_order_check(
+        [mk("m0", "layout", "space", loci_ab)],
+        [mk("mk0", "layout", "space", loci_ba)],
+        first_diagnoses={
+            "m0": {
+                "aspect": "space",
+                "change_kind": "channel-layout",
+                "metrics": {"extra_channel_owner": "B"},
+            }
+        },
+        second_diagnoses={
+            "mk0": {
+                "aspect": "space",
+                "change_kind": "channel-layout",
+                "metrics": {"extra_channel_owner": "B"},
+            }
+        },
+    )
+    assert cl_bad[0].checks[-1].result == "fail"
+
+    # Different physical dimension when aspect matches via orig_aspect -> fail
+    dd1, _ = evidence.apply_measurement_order_check(
+        [mk("m0", "fused", "dynamics", loci_ab)],
+        [mk("mk0", "rev", "articulation", loci_ba)],
+        first_diagnoses={
+            "m0": {"aspect": "articulation", "change_kind": "balance", "metrics": {"rms_db": 4.0}}
+        },
+        second_diagnoses={
+            "mk0": {"aspect": "articulation", "change_kind": "attack", "metrics": {"rise_diff_db": -4.0}}
+        },
+    )
+    assert dd1[0].checks[-1].result == "fail" and "different physical dimension" in dd1[0].checks[-1].detail
+
+    # Unsigned timing diagnosis -> n/a; non-differs claim untouched
+    u_na, _ = evidence.apply_measurement_order_check(
+        [
+            mk("m0", "Timing shift (~50 ms)", "rhythm", loci_ab),
+            mk("m1", "Same", "rhythm", loci_ab, relation="unchanged"),
+        ],
+        [mk("mk0", "Timing shift (~50 ms)", "rhythm", loci_ba)],
+        first_diagnoses={"m0": {"aspect": "rhythm", "change_kind": "timing"}},
+        second_diagnoses={"mk0": {"aspect": "rhythm", "change_kind": "timing"}},
+    )
+    assert u_na[0].checks[-1].result == "n/a"
+    assert u_na[1].checks == ()
+
+
+@pytest.mark.parametrize(
+    ("text", "include_abs", "expected"),
+    [
+        ("sharper attack in B", False, {"attack": (1, False)}),
+        ("softer attack in B", False, {"attack": (-1, False)}),
+        ("more staccato in B", False, {"articulation_length": (1, False)}),
+        ("more legato in B", False, {"articulation_length": (-1, False)}),
+        ("more prominent in B", False, {"loudness": (1, False)}),
+        ("lower level in B", False, {"loudness": (-1, False)}),
+        ("B is higher pitch than A", False, {"pitch": (1, False)}),
+        ("B is lower pitch than A", False, {"pitch": (-1, False)}),
+        ("B is brighter than A", False, {"brightness": (1, False)}),
+        ("B is darker than A", False, {"brightness": (-1, False)}),
+        ("resonance boost in B", False, {"resonance": (1, False)}),
+        ("resonance cut in B", False, {"resonance": (-1, False)}),
+        ("B is faster than A", False, {"tempo": (1, False)}),
+        ("B is slower than A", False, {"tempo": (-1, False)}),
+        ("B enters earlier than A", False, {"timing": (1, False)}),
+        ("B enters later than A", False, {"timing": (-1, False)}),
+        ("B is wider than A", False, {"stereo_width": (1, False)}),
+        ("B is narrower than A", False, {"stereo_width": (-1, False)}),
+        ("B is panned right", False, {"pan": (1, False)}),
+        ("B is panned left", False, {"pan": (-1, False)}),
+        ("B is wetter than A", False, {"reverb": (1, False)}),
+        ("B is drier than A", False, {"reverb": (-1, False)}),
+        ("Voice added in B", False, {"presence": (1, False)}),
+        ("Voice removed in B", False, {"presence": (-1, False)}),
+        ("hard strike onset", True, {"attack": (1, False)}),
+        ("gentle swell onset", True, {"attack": (-1, False)}),
+        ("loud foreground melody", True, {"loudness": (1, False)}),
+        ("quiet subdued melody", True, {"loudness": (-1, False)}),
+        ("bright crisp tone", True, {"brightness": (1, False)}),
+        ("dark muffled tone", True, {"brightness": (-1, False)}),
+        ("staccato articulation", True, {"articulation_length": (1, False)}),
+        ("legato articulation", True, {"articulation_length": (-1, False)}),
+        ("on the right channel", True, {"pan": (1, False)}),
+        ("on the left channel", True, {"pan": (-1, False)}),
+        ("wet reverberant hall", True, {"reverb": (1, False)}),
+        ("dry close sound", True, {"reverb": (-1, False)}),
+    ],
+)
+def test_extract_text_dimensions_all_physical_axes(text, include_abs, expected):
+    dims, amb = evidence.extract_text_dimensions(text, include_absolute=include_abs)
+    assert dims == expected
+    assert amb == frozenset()
+
+
+def test_order_and_measurement_boundaries_for_mutation_coverage():
+    def mk(
+        cid: str,
+        txt: str,
+        aspect: str = "dynamics",
+        loci: list[Locus] | None = None,
+        origin: str = "model",
+        relation: str | None = "differs",
+    ) -> evidence.Claim:
+        return evidence.make_claim(
+            id=cid,
+            origin=origin,
+            text=txt,
+            aspect=aspect,
+            scale="event",
+            loci=loci or [Locus("A", 1.0, 2.0), Locus("B", 1.0, 2.0)],
+            relation=relation,
+            basis="audio",
+            confidence="high",
+        )
+
+    # Exact magnitude tolerance boundaries per unit (db:3, cents:25, st:1, ms:30, hz:20) and 0.5*max rule
+    assert evidence._magnitudes_compatible("db", 3.0, 6.0) is True
+    assert evidence._magnitudes_compatible("db", 3.0, 6.1) is False
+    assert evidence._magnitudes_compatible("db", 10.0, 15.0) is True
+    assert evidence._magnitudes_compatible("db", 10.0, 21.0) is False
+    assert evidence._magnitudes_compatible("cents", 10.0, 35.0) is True
+    assert evidence._magnitudes_compatible("cents", 10.0, 36.0) is False
+    assert evidence._magnitudes_compatible("st", 1.0, 2.0) is True
+    assert evidence._magnitudes_compatible("st", 1.0, 2.2) is False
+    assert evidence._magnitudes_compatible("ms", 10.0, 40.0) is True
+    assert evidence._magnitudes_compatible("ms", 10.0, 41.0) is False
+    assert evidence._magnitudes_compatible("hz", 10.0, 30.0) is True
+    assert evidence._magnitudes_compatible("hz", 10.0, 31.0) is False
+
+    # Singular cent + cross-links for cents/st/ms/hz + negative delta sign checks
+    for t1, t2, asp, exp in (
+        ("Pitch shifted +1 cent", "Pitch shifted +10 cents", "pitch", "pass"),
+        ("Pitch shifted -20 cents", "Pitch shifted -25 cents", "pitch", "pass"),
+        ("Pitch shifted -20 cents", "Pitch shifted +20 cents", "pitch", "fail"),
+        ("Pitch shifted +20 cents", "B is higher pitch than A", "pitch", "pass"),
+        ("Pitch shifted -20 cents", "B is lower pitch than A", "pitch", "pass"),
+        ("Pitch shifted -20 cents", "B is higher pitch than A", "pitch", "fail"),
+        ("Timing offset +10 ms", "B enters earlier than A", "rhythm", "pass"),
+        ("Timing offset -10 ms", "B enters later than A", "rhythm", "pass"),
+        ("B is not +6 dB", "B is -6 dB", "dynamics", "n/a"),
+        ("B is +6 dB", "B is not -6 dB", "dynamics", "n/a"),
+        ("Level changed -6 dB", "B is quieter than A", "dynamics", "pass"),
+        ("Level changed -6 dB", "B is not quieter than A", "dynamics", "fail"),
+        ("B is not quieter than A", "Level changed -6 dB", "dynamics", "fail"),
+        ("B is not louder than A", "Level changed -6 dB", "dynamics", "n/a"),
+        ("Level changed +3 dB; not +3 dB", "Level changed +3 dB", "dynamics", "n/a"),
+    ):
+        r1, r2 = evidence.apply_order_check([mk("c0", t1, asp)], [mk("k0", t2, asp)])
+        assert r1[0].checks[-1].result == exp, (t1, t2)
+        assert r2[0].checks[-1].result == exp, (t1, t2)
+
+    # Exact detail messages on magnitude & physical-dimension failures
+    m_f1, _ = evidence.apply_order_check(
+        [mk("c0", "B is louder than A by +3 dB.")], [mk("k0", "B is louder than A by +15 dB.")]
+    )
+    assert m_f1[0].checks[-1].detail == "counterbalanced run states incompatible magnitude"
+    d_f1, _ = evidence.apply_order_check(
+        [mk("c0", "In B panned left.", "space")], [mk("k0", "In B drier.", "space")]
+    )
+    assert d_f1[0].checks[-1].detail == "counterbalanced run describes a different physical dimension"
+
+    # apply_measurement_order_check: non-reversed second_pair, missing diag fallback, non-differs in second
+    loci_ab = [Locus("A", 1.0, 2.0), Locus("B", 1.0, 2.0)]
+    same_pair_1, same_pair_2 = evidence.apply_measurement_order_check(
+        [mk("m0", "Uniform loudness (+6.0 dB louder)", "dynamics", loci_ab, origin="measurement")],
+        [
+            mk("mk0", "Uniform loudness (+6.0 dB louder)", "dynamics", loci_ab, origin="measurement"),
+            mk("mk1", "Unchanged", "dynamics", loci_ab, origin="measurement", relation="unchanged"),
+        ],
+        first_diagnoses={
+            "m0": {"aspect": "dynamics", "change_kind": "dynamics", "metrics": {"dl_mean": 6.0}}
+        },
+        second_diagnoses={
+            "mk0": {"aspect": "dynamics", "change_kind": "dynamics", "metrics": {"dl_mean": 6.0}}
+        },
+        first_pair=("A", "B"),
+        second_pair=("A", "B"),
+    )
+    assert same_pair_1[0].checks[-1].result == "pass"
+    assert same_pair_2[0].checks[-1].result == "pass"
+    assert same_pair_2[1].checks == ()
+
+    # Fallback when diagnosis dict missing uses flipped text semantics
+    fb1, fb2 = evidence.apply_measurement_order_check(
+        [mk("m0", "Uniform (+6.0 dB louder)", "dynamics", loci_ab, origin="measurement")],
+        [mk("mk0", "Uniform (-6.0 dB quieter)", "dynamics", loci_ab, origin="measurement")],
+        first_diagnoses={},
+        second_diagnoses={},
+    )
+    assert fb1[0].checks[-1].result == "pass" and fb2[0].checks[-1].result == "pass"
+
+    # Non-overlapping loci fail in measurement order check
+    no_ov, _ = evidence.apply_measurement_order_check(
+        [mk("m0", "Loud", "dynamics", [Locus("A", 0.0, 1.0)], origin="measurement")],
+        [mk("mk0", "Quiet", "dynamics", [Locus("A", 8.0, 9.0)], origin="measurement")],
+        first_diagnoses={
+            "m0": {"aspect": "dynamics", "change_kind": "dynamics", "metrics": {"dl_mean": 6.0}}
+        },
+        second_diagnoses={
+            "mk0": {"aspect": "dynamics", "change_kind": "dynamics", "metrics": {"dl_mean": -6.0}}
+        },
+    )
+    assert no_ov[0].checks[-1].result == "fail"
+    assert no_ov[0].checks[-1].detail == "no matching differs-claim in counterbalanced run"
+
+    # time-varying-dynamics strictly negative vs strictly positive fails
+    tv_f, _ = evidence.apply_measurement_order_check(
+        [mk("m0", "TV", "dynamics", loci_ab, origin="measurement")],
+        [mk("mk0", "TV", "dynamics", loci_ab, origin="measurement")],
+        first_diagnoses={
+            "m0": {
+                "aspect": "dynamics",
+                "change_kind": "time-varying-dynamics",
+                "metrics": {"rms_db_min": -5.0, "rms_db_max": -2.0},
+            }
+        },
+        second_diagnoses={
+            "mk0": {
+                "aspect": "dynamics",
+                "change_kind": "time-varying-dynamics",
+                "metrics": {"rms_db_min": -5.0, "rms_db_max": -2.0},
+            }
+        },
+    )
+    assert tv_f[0].checks[-1].result == "fail"
+
+    # apply_atomic_checks exact boundary thresholds (support=0.35, sym=0.25, ctx_margin=0.20, 0.78, 0.50)
+    c_b = mk("c0", "steady", "dynamics", [Locus("A", 0.0, 1.0)], relation=None)
+    b_hi, _ = evidence.apply_atomic_checks([c_b], {"c0": {"p_audio": 0.78, "p_swap": 0.53}})
+    assert b_hi[0].confidence == "high"
+    assert b_hi[0].checks[-1].result == "pass"
+    assert b_hi[0].checks[-1].detail == "decision-1 p_audio=0.78, swap=0.53, |delta|=0.25"
+    b_med, _ = evidence.apply_atomic_checks([c_b], {"c0": {"p_audio": 0.50, "p_swap": 0.24}})
+    assert b_med[0].confidence == "low" and b_med[0].checks[-1].result == "fail"
+    b_low, _ = evidence.apply_atomic_checks([c_b], {"c0": {"p_audio": 0.35, "p_text_only": 0.90}})
+    assert b_low[0].basis == "audio" and b_low[0].confidence == "low"
+    assert b_low[0].checks[0].detail == "audio support retained (audio=0.35, text=0.90)"
+    b_ctx, notes_b = evidence.apply_atomic_checks([c_b], {"c0": {"p_audio": 0.34, "p_text_only": 0.54}})
+    assert b_ctx[0].basis == "context"
+    assert b_ctx[0].checks[0].detail == "context-only support (audio=0.34, text=0.54)"
+    assert notes_b == ("c0: basis downgraded to context (audio=0.34, text=0.54)",)
+    b_noctx, _ = evidence.apply_atomic_checks([c_b], {"c0": {"p_audio": 0.34, "p_text_only": 0.53}})
+    assert b_noctx[0].basis == "audio"

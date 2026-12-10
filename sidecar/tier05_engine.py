@@ -86,6 +86,16 @@ def _softmax(logits: np.ndarray, temp: float = 1.0) -> np.ndarray:
     return e / np.sum(e)
 
 
+def _file_identity(path: Path) -> str:
+    """Content-verified input identity shared by top-level and nested AMT caches."""
+    st = path.stat()
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        while chunk := fh.read(1 << 20):
+            h.update(chunk)
+    return f"{ENGINE_VERSION}|{path}|{st.st_size}|{st.st_mtime_ns}|{h.hexdigest()}"
+
+
 def _select_active_window(y: np.ndarray, sr: int, max_s: float) -> tuple[np.ndarray, float]:
     dur = len(y) / sr
     if dur <= max_s:
@@ -103,14 +113,21 @@ def _select_active_window(y: np.ndarray, sr: int, max_s: float) -> tuple[np.ndar
     return y[best_i : best_i + win], best_i / sr
 
 
-def continuous_tuning_physics(y: np.ndarray, sr: int) -> dict[str, Any]:
+def continuous_tuning_physics(y: np.ndarray, sr: int, *, base_offset_s: float = 0.0) -> dict[str, Any]:
     """Culture-neutral 100-cent grid concentration via high-res parabolic spectral peaks.
 
     Invariant to global reference pitch (A415, A440, A444 all yield high concentration R);
     non-12-TET systems (Javanese Slendro/Pelog, microtonal modes) yield low R and high
     median deviation from any uniform 100-cent grid.
     """
-    seg, _ = _select_active_window(y, sr, max_s=45.0)
+    seg, win_off = _select_active_window(y, sr, max_s=45.0)
+    win_dur = (len(seg) / float(sr)) if sr > 0 else 0.0
+    cov = {
+        "local_start_s": round(win_off, 3),
+        "local_end_s": round(win_off + win_dur, 3),
+        "analyzed_start_s": round(base_offset_s + win_off, 3),
+        "analyzed_end_s": round(base_offset_s + win_off + win_dur, 3),
+    }
     target_sr = 22050
     if sr != target_sr:
         seg = soxr.resample(seg, sr, target_sr).astype(np.float32)
@@ -163,6 +180,7 @@ def continuous_tuning_physics(y: np.ndarray, sr: int) -> dict[str, Any]:
     if len(frame_peaks_cents) < 12:
         return {
             "available": False,
+            **cov,
             "n_peaks": len(frame_peaks_cents),
             "circular_resultant_r": None,
             "median_grid_dev_cents": None,
@@ -190,6 +208,7 @@ def continuous_tuning_physics(y: np.ndarray, sr: int) -> dict[str, Any]:
 
     return {
         "available": True,
+        **cov,
         "n_peaks": len(c_arr),
         "circular_resultant_r": round(r_val, 4),
         "median_grid_dev_cents": round(float(np.median(abs_dev)), 2),
@@ -239,8 +258,18 @@ def compute_pitch_contour_features(
     notes: list[dict[str, Any]],
     y: np.ndarray,
     sr: int,
+    *,
+    local_start_s: float = 0.0,
+    base_offset_s: float = 0.0,
 ) -> dict[str, Any]:
     """Compute culture-neutral pitch contour geometry and 4-way contour probabilities."""
+    win_dur = (len(y) / float(sr)) if sr > 0 else 0.0
+    cov = {
+        "local_start_s": round(local_start_s, 3),
+        "local_end_s": round(local_start_s + win_dur, 3),
+        "analyzed_start_s": round(base_offset_s + local_start_s, 3),
+        "analyzed_end_s": round(base_offset_s + local_start_s + win_dur, 3),
+    }
     pts: list[tuple[float, float]] = []
     source_used = "dettato_notes"
     if len(notes) >= 3:
@@ -266,6 +295,7 @@ def compute_pitch_contour_features(
     if len(pts) < 3:
         return {
             "available": False,
+            **cov,
             "source": source_used,
             "n_points": len(pts),
             "contour_probs": {"A": 0.25, "B": 0.25, "C": 0.25, "D": 0.25},
@@ -325,6 +355,7 @@ def compute_pitch_contour_features(
     labels = ("A", "B", "C", "D")
     return {
         "available": True,
+        **cov,
         "source": source_used,
         "n_points": n,
         "start_hz": round(440.0 * (2.0 ** (c_start / 1200.0)), 2),
@@ -346,38 +377,72 @@ def compute_pitch_contour_features(
     }
 
 
-def compute_polyphony_and_voices(notes: list[dict[str, Any]], duration_s: float) -> dict[str, Any]:
-    """Compute concurrent polyphony timeline, register entries, and per-voice duty cycles."""
+def compute_polyphony_and_voices(
+    notes: list[dict[str, Any]],
+    duration_s: float,
+    *,
+    time_offset_s: float = 0.0,
+    local_start_s: float = 0.0,
+    grouper_used: bool = False,
+) -> dict[str, Any]:
+    """Compute concurrent polyphony timeline, grouped source counts, register entries, and duty cycles.
+
+    `notes` are in local segment coordinates [0, duration_s]; emitted event timestamps
+    (`first_onset_s`, `register_entries_s`) and coverage bounds (`analyzed_start_s`, `analyzed_end_s`)
+    are shifted by `time_offset_s` into recording time, while `local_start_s`/`local_end_s` record
+    excerpt-relative coverage.
+    """
+    cov = {
+        "local_start_s": round(local_start_s, 3),
+        "local_end_s": round(local_start_s + max(0.0, duration_s), 3),
+        "analyzed_start_s": round(time_offset_s, 3),
+        "analyzed_end_s": round(time_offset_s + max(0.0, duration_s), 3),
+    }
     if not notes:
         return {
             "available": False,
+            **cov,
+            "grouper_used": grouper_used,
             "n_notes": 0,
             "max_concurrent": 0,
             "p95_concurrent": 0,
             "p90_concurrent": 0,
             "mean_concurrent": 0.0,
+            "distinct_tracks": 0,
+            "source_count": 0 if grouper_used else None,
+            "max_concurrent_tracks": 0 if grouper_used else None,
+            "p95_concurrent_tracks": 0.0 if grouper_used else None,
+            "p90_concurrent_tracks": 0.0 if grouper_used else None,
+            "chord_synchrony_frac": 0.0,
+            "pitch_span_cents": 0.0,
             "tracks": [],
             "pitch_rank_voices": [],
-            "register_entries_s": {},
+            "register_entries_s": {"low": None, "mid": None, "high": None},
             "register_entry_order": [],
+            "entry_spread_s": None,
         }
 
     # Filter low-salience harmonic ghosts (<0.30) and trim 60ms legato release tails to avoid
-    # counting beat-transition overlaps as extra simultaneous voices; count distinct MIDI pitches/frame.
+    # counting beat-transition overlaps as extra simultaneous voices; count distinct MIDI pitches/frame
+    # separately from distinct grouped source tracks/frame.
     hop = 0.02
-    n_frames = max(1, math.ceil(max(duration_s, max(n["offset_s"] for n in notes)) / hop))
+    span_dur = max(duration_s, max(float(n["offset_s"]) for n in notes))
+    n_frames = max(1, math.ceil(span_dur / hop))
     frame_pitches: list[set[int]] = [set() for _ in range(n_frames)]
+    frame_tracks: list[set[int]] = [set() for _ in range(n_frames)]
     salient_notes = [
         n for n in notes if float(n.get("salience", 1.0)) >= 0.30 and float(n["duration_s"]) >= 0.06
     ]
     used_notes = salient_notes if len(salient_notes) >= 4 else notes
     for n in used_notes:
-        eff_off = max(n["onset_s"] + 0.04, n["offset_s"] - 0.06)
-        i0 = max(0, min(n_frames - 1, int(n["onset_s"] / hop)))
+        eff_off = max(float(n["onset_s"]) + 0.04, float(n["offset_s"]) - 0.06)
+        i0 = max(0, min(n_frames - 1, int(float(n["onset_s"]) / hop)))
         i1 = max(i0 + 1, min(n_frames, math.ceil(eff_off / hop)))
-        p_bin = int(n.get("midi_est", round(69.0 + 12.0 * math.log2(max(n["pitch_hz"], 1.0) / 440.0))))
+        p_bin = int(n.get("midi_est", round(69.0 + 12.0 * math.log2(max(float(n["pitch_hz"]), 1.0) / 440.0))))
+        t_idx_n = int(n.get("track_idx", 0))
         for fi in range(i0, i1):
             frame_pitches[fi].add(p_bin)
+            frame_tracks[fi].add(t_idx_n)
     conc = np.array([len(s) for s in frame_pitches], dtype=np.int32)
     active = conc[conc > 0]
     max_c = int(np.max(active)) if len(active) else 0
@@ -386,10 +451,43 @@ def compute_polyphony_and_voices(notes: list[dict[str, Any]], duration_s: float)
     p75_c = float(np.percentile(active, 75)) if len(active) else 0.0
     mean_c = float(np.mean(active)) if len(active) else 0.0
 
+    conc_tr = np.array([len(s) for s in frame_tracks], dtype=np.int32)
+    active_tr = conc_tr[conc_tr > 0]
+    max_ct = int(np.max(active_tr)) if len(active_tr) else 0
+    p95_ct = float(np.percentile(active_tr, 95)) if len(active_tr) else 0.0
+    p90_ct = float(np.percentile(active_tr, 90)) if len(active_tr) else 0.0
+
+    # Measure intra-track chord synchrony: fraction of notes sharing an onset (<= 35 ms) with a different
+    # pitch inside the same track (high for single-instrument block chords, low for independent lines).
     by_track: dict[tuple[int, str], list[dict[str, Any]]] = {}
     for n in notes:
         key = (int(n["track_idx"]), str(n["track_name"]))
         by_track.setdefault(key, []).append(n)
+
+    sync_notes = 0
+    for t_notes in by_track.values():
+        ts_ord = sorted(t_notes, key=lambda x: float(x["onset_s"]))
+        n_t = len(ts_ord)
+        for i in range(n_t):
+            oi = float(ts_ord[i]["onset_s"])
+            pi = int(ts_ord[i].get("midi_est", round(float(ts_ord[i]["pitch_hz"]))))
+            has_peer = False
+            for j in range(i - 1, -1, -1):
+                if oi - float(ts_ord[j]["onset_s"]) > 0.035:
+                    break
+                if int(ts_ord[j].get("midi_est", round(float(ts_ord[j]["pitch_hz"])))) != pi:
+                    has_peer = True
+                    break
+            if not has_peer:
+                for j in range(i + 1, n_t):
+                    if float(ts_ord[j]["onset_s"]) - oi > 0.035:
+                        break
+                    if int(ts_ord[j].get("midi_est", round(float(ts_ord[j]["pitch_hz"])))) != pi:
+                        has_peer = True
+                        break
+            if has_peer:
+                sync_notes += 1
+    chord_sync_frac = round(sync_notes / max(len(notes), 1), 3)
 
     tracks_out: list[dict[str, Any]] = []
     for (t_idx, t_name), t_notes in sorted(by_track.items()):
@@ -406,6 +504,7 @@ def compute_polyphony_and_voices(notes: list[dict[str, Any]], duration_s: float)
             for i in range(len(t_notes_s) - 1)
             if 0.08 <= (t_notes_s[i + 1]["onset_s"] - t_notes_s[i]["onset_s"]) <= 2.5
         ]
+        last_off_loc = max(float(x["offset_s"]) for x in t_notes_s)
         tracks_out.append(
             {
                 "track_idx": t_idx,
@@ -414,7 +513,8 @@ def compute_polyphony_and_voices(notes: list[dict[str, Any]], duration_s: float)
                 "median_pitch_hz": round(float(np.median(hzs)), 2),
                 "p10_pitch_hz": round(float(np.percentile(hzs, 10)), 2),
                 "p90_pitch_hz": round(float(np.percentile(hzs, 90)), 2),
-                "first_onset_s": round(float(t_notes_s[0]["onset_s"]), 3),
+                "first_onset_s": round(float(t_notes_s[0]["onset_s"]) + time_offset_s, 3),
+                "last_offset_s": round(min(duration_s, last_off_loc) + time_offset_s, 3),
                 "median_duration_s": round(float(np.median(durs)), 3),
                 "median_ioi_s": round(float(np.median(iois)), 3) if iois else None,
                 "median_duty_cycle": round(float(np.median(duties)), 3) if duties else None,
@@ -423,9 +523,17 @@ def compute_polyphony_and_voices(notes: list[dict[str, Any]], duration_s: float)
         )
     tracks_out.sort(key=lambda x: x["median_pitch_hz"], reverse=True)
 
+    min_src_notes = max(2, int(0.03 * len(notes)))
+    active_sources = [t for t in tracks_out if t["note_count"] >= min_src_notes]
+    source_count = (len(active_sources) if active_sources else len(tracks_out)) if grouper_used else None
+
     k_voices = max(1, min(4, round(p90_c) if p90_c >= 1.5 else 1))
     rank_streams: list[list[dict[str, Any]]] = [[] for _ in range(k_voices)]
     all_hz = np.array([n["pitch_hz"] for n in notes], dtype=np.float64)
+    pitch_span_cents = round(
+        _hz_to_cents(float(np.max(all_hz))) - _hz_to_cents(float(np.min(all_hz))),
+        1,
+    )
     edges = np.quantile(all_hz, np.linspace(0.0, 1.0, k_voices + 1)) if k_voices > 1 else np.array([0.0, 1e9])
     for n in sorted(notes, key=lambda x: x["onset_s"]):
         idx = 0
@@ -471,17 +579,23 @@ def compute_polyphony_and_voices(notes: list[dict[str, Any]], duration_s: float)
         entry_t: float | None = None
         for i, n in enumerate(r_list):
             if i + 1 < len(r_list) and (r_list[i + 1]["onset_s"] - n["onset_s"]) <= 3.0:
-                entry_t = round(float(n["onset_s"]), 3)
+                entry_t = round(float(n["onset_s"]) + time_offset_s, 3)
                 break
         if entry_t is None and r_list:
-            entry_t = round(float(r_list[0]["onset_s"]), 3)
+            entry_t = round(float(r_list[0]["onset_s"]) + time_offset_s, 3)
         reg_entries[r_name] = entry_t
-    ordered_regs = [
-        k for k, v in sorted(reg_entries.items(), key=lambda kv: kv[1] if kv[1] is not None else 1e9)
-    ]
+    present_regs = [(k, v) for k, v in reg_entries.items() if v is not None]
+    ordered_regs = [k for k, _ in sorted(present_regs, key=lambda kv: kv[1])]
+    entry_spread: float | None = (
+        round(max(v for _, v in present_regs) - min(v for _, v in present_regs), 3)
+        if len(present_regs) == 3
+        else None
+    )
 
     return {
         "available": True,
+        **cov,
+        "grouper_used": grouper_used,
         "n_notes": len(notes),
         "max_concurrent": max_c,
         "p95_concurrent": round(p95_c, 2),
@@ -489,37 +603,57 @@ def compute_polyphony_and_voices(notes: list[dict[str, Any]], duration_s: float)
         "p75_concurrent": round(p75_c, 2),
         "mean_concurrent": round(mean_c, 2),
         "distinct_tracks": len(tracks_out),
+        "source_count": source_count,
+        "max_concurrent_tracks": max_ct if grouper_used else None,
+        "p95_concurrent_tracks": round(p95_ct, 2) if grouper_used else None,
+        "p90_concurrent_tracks": round(p90_ct, 2) if grouper_used else None,
+        "chord_synchrony_frac": chord_sync_frac,
+        "pitch_span_cents": pitch_span_cents,
         "tracks": tracks_out,
         "pitch_rank_voices": rank_voices_out,
         "register_entries_s": reg_entries,
         "register_entry_order": ordered_regs,
-        "entry_spread_s": round(
-            max(v for v in reg_entries.values() if v is not None)
-            - min(v for v in reg_entries.values() if v is not None),
-            3,
-        )
-        if all(v is not None for v in reg_entries.values())
-        else 0.0,
+        "entry_spread_s": entry_spread,
     }
 
 
-def compute_motif_recurrence(notes: list[dict[str, Any]], duration_s: float) -> dict[str, Any]:
-    """Culture-neutral opening-theme self-similarity, inversion, and return detection."""
+def compute_motif_recurrence(
+    notes: list[dict[str, Any]],
+    duration_s: float,
+    *,
+    time_offset_s: float = 0.0,
+    local_start_s: float = 0.0,
+) -> dict[str, Any]:
+    """Culture-neutral opening-theme self-similarity, inversion, and return detection.
+
+    `notes` are in local segment coordinates [0, duration_s]; emitted windows and return bounds are
+    clamped to [0, duration_s] and shifted once by `time_offset_s` into recording time.
+    """
+    cov = {
+        "local_start_s": round(local_start_s, 3),
+        "local_end_s": round(local_start_s + max(0.0, duration_s), 3),
+        "analyzed_start_s": round(time_offset_s, 3),
+        "analyzed_end_s": round(time_offset_s + max(0.0, duration_s), 3),
+    }
     if len(notes) < 12 or duration_s < 15.0:
-        return {"available": False, "motif_returns": [], "total_occurrences": 0}
+        return {"available": False, **cov, "motif_returns": [], "total_occurrences": 0}
 
     hop = 0.05
     n_frames = math.ceil(duration_s / hop)
     contour = np.full(n_frames, np.nan, dtype=np.float64)
     for n in sorted(notes, key=lambda x: x["pitch_hz"]):
-        i0 = max(0, min(n_frames - 1, int(n["onset_s"] / hop)))
-        i1 = max(i0 + 1, min(n_frames, math.ceil(n["offset_s"] / hop)))
+        on_loc = float(n["onset_s"])
+        off_loc = float(n["offset_s"])
+        if off_loc <= 0.0 or on_loc >= duration_s:
+            continue
+        i0 = max(0, min(n_frames - 1, int(max(0.0, on_loc) / hop)))
+        i1 = max(i0 + 1, min(n_frames, math.ceil(min(duration_s, off_loc) / hop)))
         c = _hz_to_cents(float(n["pitch_hz"]))
         contour[i0:i1] = c
 
     valid = np.where(~np.isnan(contour))[0]
     if len(valid) < 40:
-        return {"available": False, "motif_returns": [], "total_occurrences": 0}
+        return {"available": False, **cov, "motif_returns": [], "total_occurrences": 0}
     start_idx = int(valid[0])
     end_idx = min(n_frames, start_idx + int(8.0 / hop))
     gap_run = 0
@@ -533,12 +667,12 @@ def compute_motif_recurrence(notes: list[dict[str, Any]], duration_s: float) -> 
             gap_run = 0
     w_len = end_idx - start_idx
     if w_len < int(3.0 / hop):
-        return {"available": False, "motif_returns": [], "total_occurrences": 0}
+        return {"available": False, **cov, "motif_returns": [], "total_occurrences": 0}
 
     tmpl = contour[start_idx:end_idx]
     t_mask = ~np.isnan(tmpl)
     if np.mean(t_mask) < 0.4:
-        return {"available": False, "motif_returns": [], "total_occurrences": 0}
+        return {"available": False, **cov, "motif_returns": [], "total_occurrences": 0}
     tmpl_c = tmpl[t_mask] - np.mean(tmpl[t_mask])
     tmpl_norm = float(np.linalg.norm(tmpl_c)) + 1e-6
 
@@ -570,10 +704,15 @@ def compute_motif_recurrence(notes: list[dict[str, Any]], duration_s: float) -> 
 
     best_curve = np.maximum(norm_corrs, inv_corrs)
     min_dist = max(1, int(0.8 * w_len))
-    peaks, _ = scipy_signal.find_peaks(best_curve, height=0.72, distance=min_dist)
+    # Pad leading zero so an opening motif starting at t=0.0s (index 0) is detected consistently.
+    padded_peaks, _ = scipy_signal.find_peaks(
+        np.pad(best_curve, (1, 0), constant_values=0.0), height=0.72, distance=min_dist
+    )
+    peaks = padded_peaks - 1
     returns: list[dict[str, Any]] = []
     for pk in peaks:
-        t0 = float(pk * hop)
+        t0_loc = min(duration_s, float(pk * hop))
+        t1_loc = min(duration_s, t0_loc + w_len * hop)
         nc = float(norm_corrs[pk])
         ic = float(inv_corrs[pk])
         rc = float(ret_corrs[pk])
@@ -590,8 +729,8 @@ def compute_motif_recurrence(notes: list[dict[str, Any]], duration_s: float) -> 
             tf = "unchanged"
         returns.append(
             {
-                "start_s": round(t0, 2),
-                "end_s": round(t0 + w_len * hop, 2),
+                "start_s": round(time_offset_s + t0_loc, 2),
+                "end_s": round(time_offset_s + t1_loc, 2),
                 "transform": tf,
                 "normal_corr": round(nc, 3),
                 "inverted_corr": round(ic, 3),
@@ -599,9 +738,12 @@ def compute_motif_recurrence(notes: list[dict[str, Any]], duration_s: float) -> 
                 "transposition_cents": round(tc, 1),
             }
         )
+    open_s = round(time_offset_s + min(duration_s, start_idx * hop), 2)
+    open_e = round(time_offset_s + min(duration_s, end_idx * hop), 2)
     return {
         "available": True,
-        "opening_window_s": [round(start_idx * hop, 2), round(end_idx * hop, 2)],
+        **cov,
+        "opening_window_s": [open_s, open_e],
         "total_occurrences": len(returns),
         "motif_returns": returns,
     }
@@ -853,7 +995,7 @@ class Tier05Engine:
         self._beat_frames: Audio2Frames | None = None
         self._beat_post: Postprocessor | None = None
         self._cache: dict[str, dict[str, Any]] = {}
-        self._amt_cache: dict[str, tuple[list[dict[str, Any]], dict[str, Any]]] = {}
+        self._amt_cache: dict[str, tuple[list[dict[str, Any]], float, float, dict[str, Any]]] = {}
         self._amt_inflight: dict[str, threading.Event] = {}
         self._state_lock = threading.Lock()
         self._gpu_lock = threading.Lock()
@@ -995,15 +1137,35 @@ class Tier05Engine:
         notes.sort(key=lambda x: (x["onset_s"], x["pitch_hz"]))
         return notes, {"info": info, "track_names": track_names}
 
-    def _beats_array(self, y: np.ndarray, sr: int) -> dict[str, Any]:
+    def _beats_array(self, y: np.ndarray, sr: int, *, base_offset_s: float = 0.0) -> dict[str, Any]:
         self.load()
         assert self._beat_frames is not None and self._beat_post is not None
-        seg, offset_s = _select_active_window(y, sr, max_s=45.0)
+        seg, win_off = _select_active_window(y, sr, max_s=45.0)
+        win_dur = (len(seg) / float(sr)) if sr > 0 else 0.0
+        cov = {
+            "local_start_s": round(win_off, 3),
+            "local_end_s": round(win_off + win_dur, 3),
+            "analyzed_start_s": round(base_offset_s + win_off, 3),
+            "analyzed_end_s": round(base_offset_s + win_off + win_dur, 3),
+        }
+        seg_rms = float(np.sqrt(np.mean(seg.astype(np.float64) ** 2))) if seg.size else 0.0
+        seg_peak = float(np.max(np.abs(seg))) if seg.size else 0.0
+        if seg.size == 0 or (seg_rms < 1e-4 and seg_peak < 1e-3):
+            return {
+                "available": False,
+                "reason": "silent or near-silent audio",
+                "has_signal": False,
+                "has_beat_evidence": False,
+                **cov,
+                "beat_count": 0,
+                "downbeat_count": 0,
+                "beat_times_s": [],
+            }
         with self._gpu_lock, torch.no_grad():
             beat_logits, downbeat_logits = self._beat_frames(seg, sr)
             beat_probs = torch.sigmoid(beat_logits).detach().cpu().numpy().astype(np.float64)
             beats, downbeats = self._beat_post(beat_logits, downbeat_logits)
-        beats_s = [round(float(b) + offset_s, 4) for b in beats]
+        beats_s = [round(float(b) + base_offset_s + win_off, 4) for b in beats]
         iois = np.diff(beats) if len(beats) >= 2 else np.array([], dtype=np.float64)
         iois = iois[(iois >= 0.15) & (iois <= 2.5)]
         ioi_med = float(np.median(iois)) if len(iois) else None
@@ -1030,8 +1192,12 @@ class Tier05Engine:
         pulse_score = float(
             np.clip(0.45 * min(1.0, p98 / 0.65) + 0.35 * max(0.0, ac_peak) / 0.45 + 0.20 * cv_term, 0.0, 1.0)
         )
+        has_beat_evidence = bool(len(beats_s) >= 3 and ioi_med is not None and ioi_cv is not None)
         return {
             "available": True,
+            "has_signal": True,
+            "has_beat_evidence": has_beat_evidence,
+            **cov,
             "beat_count": len(beats_s),
             "downbeat_count": len(downbeats),
             "beat_times_s": beats_s[:40],
@@ -1063,11 +1229,9 @@ class Tier05Engine:
         """Run selective culture-neutral Tier 0.5 extraction on lossless audio."""
         t0 = time.monotonic()
         p_res = Path(audio_path).resolve()
-        st = p_res.stat()
+        file_id = _file_identity(p_res)
         plan_tag = f"{need_amt}|{need_grouper}|{need_beats}|{need_tuning}|{need_motif}|{use_active_window}"
-        cache_key = hashlib.sha256(
-            f"{ENGINE_VERSION}|{p_res}|{st.st_mtime_ns}|{st.st_size}|{focus}|{max_amt_s}|{plan_tag}".encode()
-        ).hexdigest()
+        cache_key = hashlib.sha256(f"{file_id}|{focus}|{max_amt_s}|{plan_tag}".encode()).hexdigest()
         if use_cache and cache_key in self._cache and not include_raw_notes:
             cached = dict(self._cache[cache_key])
             cached["latency_s"] = round(time.monotonic() - t0, 4)
@@ -1076,12 +1240,15 @@ class Tier05Engine:
         if not (need_amt or need_beats or need_tuning):
             info_sf = sf.info(str(p_res))
             dur_fast = float(focus[1] - focus[0]) if focus is not None else float(info_sf.duration)
+            off_fast = float(focus[0]) if focus is not None else 0.0
             return {
                 "engine_version": ENGINE_VERSION,
                 "license": LICENSE_TAG,
                 "commercial_ok": True,
                 "duration_s": round(max(0.0, dur_fast), 3),
-                "offset_s": round(focus[0], 3) if focus is not None else 0.0,
+                "offset_s": round(off_fast, 3),
+                "loaded_start_s": round(off_fast, 3),
+                "loaded_end_s": round(off_fast, 3),
                 "latency_s": round(time.monotonic() - t0, 4),
                 "beats": {"available": False},
                 "tuning_physics": {"available": False},
@@ -1097,8 +1264,29 @@ class Tier05Engine:
                 max_read_s = max_amt_s
             elif (not need_amt and (need_beats or need_tuning)) or (need_amt and max_amt_s <= 60.0):
                 max_read_s = 60.0
-        y, sr, offset_s = _load_mono(p_res, focus=focus, max_read_s=max_read_s)
-        dur_s = float(sf.info(str(p_res)).duration) if focus is None else (len(y) / sr)
+        # Verify file identity brackets the read so concurrent updates never poison an older cache key.
+        identity_stable = False
+        y = np.zeros((0,), dtype=np.float32)
+        sr = 16000
+        offset_s = 0.0
+        dur_s = 0.0
+        for attempt in range(2):
+            if attempt > 0:
+                cache_key = hashlib.sha256(f"{file_id}|{focus}|{max_amt_s}|{plan_tag}".encode()).hexdigest()
+                if use_cache and cache_key in self._cache and not include_raw_notes:
+                    cached = dict(self._cache[cache_key])
+                    cached["latency_s"] = round(time.monotonic() - t0, 4)
+                    return cached
+            y, sr, offset_s = _load_mono(p_res, focus=focus, max_read_s=max_read_s)
+            loaded_dur_s = (len(y) / float(sr)) if sr > 0 else 0.0
+            dur_s = float(sf.info(str(p_res)).duration) if focus is None else loaded_dur_s
+            file_id_after = _file_identity(p_res)
+            if file_id_after == file_id:
+                identity_stable = True
+                break
+            file_id = file_id_after
+        loaded_dur_s = (len(y) / float(sr)) if sr > 0 else 0.0
+        can_cache = use_cache and identity_stable
 
         notes: list[dict[str, Any]] = []
         dettato_meta: dict[str, Any] = {"track_names": []}
@@ -1111,13 +1299,14 @@ class Tier05Engine:
                 amt_y, amt_off = _select_active_window(y, sr, max_s=max_amt_s)
             else:
                 amt_y, amt_off = y[: round(max_amt_s * sr)], 0.0
+            amt_dur_s = (len(amt_y) / float(sr)) if sr > 0 else 0.0
             amt_key = hashlib.sha256(
-                f"{p_res}|{st.st_mtime_ns}|{focus}|{max_amt_s}|{use_active_window}|{need_grouper}".encode()
+                f"{file_id}|{focus}|{max_read_s}|{max_amt_s}|{use_active_window}|{need_grouper}".encode()
             ).hexdigest()
-            cached_amt: tuple[list[dict[str, Any]], dict[str, Any]] | None = None
+            cached_amt: tuple[list[dict[str, Any]], float, float, dict[str, Any]] | None = None
             wait_evt: threading.Event | None = None
             own_evt: threading.Event | None = None
-            if use_cache:
+            if can_cache:
                 with self._state_lock:
                     if amt_key in self._amt_cache:
                         cached_amt = self._amt_cache[amt_key]
@@ -1131,30 +1320,52 @@ class Tier05Engine:
                 with self._state_lock:
                     cached_amt = self._amt_cache.get(amt_key)
             if cached_amt is not None:
-                notes, dettato_meta = cached_amt
+                local_notes, amt_off, amt_dur_s, dettato_meta = cached_amt
             else:
                 try:
-                    notes, dettato_meta = self._transcribe_array(amt_y, sr, need_grouper=need_grouper)
-                    if amt_off > 0.0 or offset_s > 0.0:
-                        shift = amt_off + offset_s
-                        for n in notes:
-                            n["onset_s"] = round(n["onset_s"] + shift, 4)
-                            n["offset_s"] = round(n["offset_s"] + shift, 4)
-                    if use_cache:
+                    local_notes, dettato_meta = self._transcribe_array(amt_y, sr, need_grouper=need_grouper)
+                    if can_cache:
                         with self._state_lock:
-                            self._amt_cache[amt_key] = (notes, dettato_meta)
+                            self._amt_cache[amt_key] = (local_notes, amt_off, amt_dur_s, dettato_meta)
                 finally:
                     if own_evt is not None:
                         with self._state_lock:
                             self._amt_inflight.pop(amt_key, None)
                         own_evt.set()
-            contour = compute_pitch_contour_features(notes, amt_y, sr)
-            poly = compute_polyphony_and_voices(notes, dur_s)
-            if need_motif and dur_s >= 20.0:
-                motif = compute_motif_recurrence(notes, dur_s)
+            amt_abs_start = offset_s + amt_off
+            if amt_abs_start > 0.0:
+                notes = [
+                    {
+                        **n,
+                        "onset_s": round(float(n["onset_s"]) + amt_abs_start, 4),
+                        "offset_s": round(float(n["offset_s"]) + amt_abs_start, 4),
+                    }
+                    for n in local_notes
+                ]
+            else:
+                notes = [dict(n) for n in local_notes]
+            contour = compute_pitch_contour_features(
+                local_notes, amt_y, sr, local_start_s=amt_off, base_offset_s=offset_s
+            )
+            poly = compute_polyphony_and_voices(
+                local_notes,
+                amt_dur_s,
+                time_offset_s=amt_abs_start,
+                local_start_s=amt_off,
+                grouper_used=need_grouper,
+            )
+            if need_motif and amt_dur_s >= 20.0:
+                motif = compute_motif_recurrence(
+                    local_notes,
+                    amt_dur_s,
+                    time_offset_s=amt_abs_start,
+                    local_start_s=amt_off,
+                )
 
-        beats = self._beats_array(y, sr) if need_beats else {"available": False}
-        tuning = continuous_tuning_physics(y, sr) if need_tuning else {"available": False}
+        beats = self._beats_array(y, sr, base_offset_s=offset_s) if need_beats else {"available": False}
+        tuning = (
+            continuous_tuning_physics(y, sr, base_offset_s=offset_s) if need_tuning else {"available": False}
+        )
 
         result: dict[str, Any] = {
             "engine_version": ENGINE_VERSION,
@@ -1162,6 +1373,8 @@ class Tier05Engine:
             "commercial_ok": True,
             "duration_s": round(dur_s, 3),
             "offset_s": round(offset_s, 3),
+            "loaded_start_s": round(offset_s, 3),
+            "loaded_end_s": round(offset_s + loaded_dur_s, 3),
             "latency_s": round(time.monotonic() - t0, 4),
             "beats": beats,
             "tuning_physics": tuning,
@@ -1170,9 +1383,11 @@ class Tier05Engine:
             "motif_recurrence": motif,
             "dettato_tracks": dettato_meta.get("track_names", []),
         }
+        if not identity_stable:
+            result["audio_changed_during_read"] = True
         if include_raw_notes:
             result["notes"] = notes
-        elif use_cache:
+        elif can_cache:
             self._cache[cache_key] = dict(result)
         return result
 

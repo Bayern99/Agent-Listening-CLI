@@ -4,7 +4,7 @@ import json
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 
-from agent_listening.evidence import ASPECTS, BASES, CONFIDENCES, RELATIONS, SCALES, VERDICTS
+from agent_listening.evidence import ASPECTS, BASES, CONFIDENCES, HEARING_SOURCES, RELATIONS, SCALES, VERDICTS
 
 CONTEXT_CHAR_LIMIT = 60_000
 
@@ -48,6 +48,18 @@ class ClipView:
     source_duration_s: float
     channels: int
     note: str | None = None
+
+
+@dataclass(frozen=True)
+class VisualProbeView:
+    label: str
+    probe_type: str
+    offset_s: float
+    duration_s: float
+    f_min_hz: float
+    f_max_hz: float
+    note: str
+    lag_s: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -149,17 +161,17 @@ def _task_text(
             "claims that support the answer."
             f"{_measurements_block(measurements)}"
         )
+    mushra_note = ""
+    if mushra_labels and task in ("compare", "compare-focus"):
+        joined = ", ".join(mushra_labels)
+        mushra_note = (
+            f"\nCalibration check: among the blind candidate clips ({joined}), exactly one is a "
+            "hidden reference excerpt matching clip A and one is a dull 3.5 kHz lowpass-filtered "
+            "anchor of that same excerpt. Identify `hidden_ref_label` (clear hidden reference) and "
+            "`hidden_anchor_label` (muffled lowpass anchor) alongside your comparison."
+        )
     if task == "compare":
         extra = f"\nFocus question: {question}" if question else ""
-        mushra_note = ""
-        if mushra_labels:
-            joined = ", ".join(mushra_labels)
-            mushra_note = (
-                f"\nCalibration check: among the blind candidate clips ({joined}), exactly one is a "
-                "hidden reference excerpt matching clip A and one is a dull 3.5 kHz lowpass-filtered "
-                "anchor of that same excerpt. Identify `hidden_ref_label` (clear hidden reference) and "
-                "`hidden_anchor_label` (muffled lowpass anchor) alongside your comparison."
-            )
         return (
             "Clip A is the earlier or reference version; clip B is the later version. Identify every "
             "perceptible difference between them (what changed, in which voice, where, and how it sounds) "
@@ -169,15 +181,6 @@ def _task_text(
     if task == "compare-focus":
         if region is None:
             raise ValueError("compare-focus needs a region")
-        mushra_note = ""
-        if mushra_labels:
-            joined = ", ".join(mushra_labels)
-            mushra_note = (
-                f"\nCalibration check: among the blind candidate clips ({joined}), exactly one is a "
-                "hidden copy identical to clip A and one is a dull 3.5 kHz lowpass-filtered anchor. "
-                "Identify `hidden_ref_label` (identical to clip A) and `hidden_anchor_label` (muffled "
-                "lowpass anchor) alongside your comparison."
-            )
         extra_q = f"\nFocus question: {question}" if question else ""
         return (
             "Clips A and B are matching excerpts of the earlier and the later version. Additional "
@@ -222,7 +225,12 @@ def _assessments_schema(targets: Sequence[str]) -> dict[str, object]:
     }
 
 
-def _schema(task: str, labels: Sequence[str], mushra_labels: Sequence[str] = ()) -> dict[str, object]:
+def _schema(
+    task: str,
+    labels: Sequence[str],
+    mushra_labels: Sequence[str] = (),
+    hearing_source: bool = False,
+) -> dict[str, object]:
     locus = {
         "type": "object",
         "properties": {
@@ -233,19 +241,18 @@ def _schema(task: str, labels: Sequence[str], mushra_labels: Sequence[str] = ())
         },
         "required": ["clip", "start", "end"],
     }
-    claim = {
-        "type": "object",
-        "properties": {
-            "text": {"type": "string"},
-            "aspect": {"type": "string", "enum": list(ASPECTS)},
-            "scale": {"type": "string", "enum": list(SCALES)},
-            "loci": {"type": "array", "items": locus},
-            "relation": {"type": "string", "enum": [*RELATIONS, "none"]},
-            "basis": {"type": "string", "enum": list(BASES)},
-            "confidence": {"type": "string", "enum": list(CONFIDENCES)},
-        },
-        "required": ["text", "aspect", "scale", "loci", "relation", "basis", "confidence"],
+    claim_props: dict[str, object] = {
+        "text": {"type": "string"},
+        "aspect": {"type": "string", "enum": list(ASPECTS)},
+        "scale": {"type": "string", "enum": list(SCALES)},
+        "loci": {"type": "array", "items": locus},
+        "relation": {"type": "string", "enum": [*RELATIONS, "none"]},
+        "basis": {"type": "string", "enum": list(BASES)},
+        "confidence": {"type": "string", "enum": list(CONFIDENCES)},
     }
+    if hearing_source:
+        claim_props["evidence_source"] = {"type": "string", "enum": list(HEARING_SOURCES)}
+    claim = {"type": "object", "properties": claim_props, "required": list(claim_props)}
     properties: dict[str, object] = {
         "summary": {"type": "string"},
         "claims": {"type": "array", "items": claim},
@@ -261,6 +268,76 @@ def _schema(task: str, labels: Sequence[str], mushra_labels: Sequence[str] = ())
     return {"type": "object", "properties": properties, "required": required}
 
 
+def _probe_clip_times(probe: VisualProbeView, clips: Sequence[ClipView]) -> str:
+    """Tell the listener how a probe's recording-time axis maps onto each clip's own time."""
+    by_label = {clip.label: clip for clip in clips}
+    if probe.probe_type == "SPEC_DIFF":
+        pairs = [(lbl, probe.lag_s if lbl == "B" else 0.0) for lbl in ("A", "B") if lbl in by_label]
+    else:
+        target = probe.label.removeprefix("SPEC_").removesuffix("_HEAD")
+        pairs = [(target, 0.0)] if target in by_label else []
+    shifts = [(lbl, by_label[lbl].offset_s - lag) for lbl, lag in pairs]
+    lag_note = ""
+    if probe.probe_type == "SPEC_DIFF" and abs(probe.lag_s) >= 1e-4:
+        lag_note = (
+            f"; the time axis is clip A recording time, and clip B is aligned by lag_s={probe.lag_s:+.3f} s "
+            f"(t_B = t_A {probe.lag_s:+.3f} s in recording time)"
+        )
+    if not any(abs(shift) >= 1e-4 for _, shift in shifts):
+        return lag_note
+    convert = " and ".join(
+        f"{'subtract' if shift >= 0 else 'add'} {abs(shift):.2f} s {'from' if shift >= 0 else 'to'} "
+        f"the axis time for clip {lbl}"
+        for lbl, shift in shifts
+    )
+    axis = "" if lag_note else f"; the time axis is clip {shifts[0][0]} recording time"
+    return f"{lag_note}{axis}; to give loci relative to each clip's own start, {convert}"
+
+
+def _visual_probes_block(visual_probes: Sequence[VisualProbeView], clips: Sequence[ClipView] = ()) -> str:
+    if not visual_probes:
+        return ""
+    lines = [
+        "Visual diagnostic spectrograms (derived from lossless PCM before audio compression; "
+        "computed from the signal, not heard):"
+    ]
+    has_spec = False
+    has_diff = False
+    for probe in visual_probes:
+        if probe.probe_type == "SPEC":
+            has_spec = True
+        elif probe.probe_type == "SPEC_DIFF":
+            has_diff = True
+        lines.append(
+            f"- {probe.label} ({probe.probe_type}): {probe.duration_s:.2f} s starting at "
+            f"{probe.offset_s:.2f} s, log-frequency {probe.f_min_hz:.0f}-{probe.f_max_hz:.0f} Hz"
+            f"{_probe_clip_times(probe, clips)} [{probe.note}]."
+        )
+    if has_spec:
+        lines.append(
+            "SPEC legend: dual-resolution log-frequency spectrogram with dashed reference ticks at "
+            "40, 80, 160, 320, 640, 1.3k, 2.6k, 5.1k Hz and bottom time ticks in seconds; dark/black "
+            "is quiet and orange/bright yellow is loud. Use it to inspect sub-bass fundamentals below "
+            "80 Hz, periodic amplitude-modulation beating ripples, narrowband stationary resonances, "
+            "and silent articulation gaps that low-bitrate mono audio compression attenuates or smears."
+        )
+    if has_diff:
+        lines.append(
+            "SPEC_DIFF legend: signed B-minus-A log-frequency difference spectrogram with matching "
+            "Hz and second ticks; blue/cyan indicates louder energy in A, black indicates unchanged "
+            "energy within 1.5 dB (or below -62 dB), and red/orange/yellow indicates louder energy in B."
+        )
+    lines.append(
+        "Use the spectrograms only to direct your listening attention, never as a substitute for "
+        'hearing. Give every claim an `evidence_source`: "heard" if you hear it in the audio, '
+        '"heard+seen" if you hear it and a spectrogram corroborates it, "seen-only" if it appears '
+        'in a spectrogram but you cannot hear it, "text-only" if it comes only from supplied text, '
+        'or "unknown" if you cannot tell. Only heard claims are reported as listening evidence; '
+        "describe spectrogram-vs-audio discrepancies in `summary` or `answer` and never invent events."
+    )
+    return "\n".join(lines)
+
+
 def build(
     task: str,
     clips: Sequence[ClipView],
@@ -270,6 +347,7 @@ def build(
     measurements: Mapping[str, object] | None = None,
     region: tuple[float, float] | None = None,
     mushra_labels: Sequence[str] = (),
+    visual_probes: Sequence[VisualProbeView] = (),
 ) -> ListeningPrompt:
     parts = [
         "Clips:",
@@ -277,11 +355,13 @@ def build(
         "",
         _task_text(task, clips, question, measurements, region, mushra_labels),
     ]
+    if visual_probes:
+        parts.append(f"\n{_visual_probes_block(visual_probes, clips)}")
     parts.extend(f"\n{_context_block(context)}" for context in contexts)
     return ListeningPrompt(
         system=INSTRUCTIONS,
         prompt="\n".join(parts),
-        schema=_schema(task, [clip.label for clip in clips], mushra_labels),
+        schema=_schema(task, [clip.label for clip in clips], mushra_labels, bool(visual_probes)),
     )
 
 
@@ -292,7 +372,8 @@ the audio. Downstream agents revise the music based on your verdicts, so an unsu
 alarm is worse than "unclear". When objective measurement claims (origin=measurement) directly measure \
 an acoustic property (attack rise time, register prominence, staggered entry times, cross-register tuning \
 alignment, narrowband resonance prominence, STL protection robustness), treat them as primary evidence \
-over vague or generic listening impressions."""
+over vague or generic listening impressions. Never mark a goal or protection met from context-only claims \
+(basis=context) or when a deterministic STL protection monitor for that item failed."""
 
 
 def _format_protection(item: ProtectionView | tuple[str, str]) -> str:

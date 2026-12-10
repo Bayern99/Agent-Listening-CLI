@@ -6,6 +6,7 @@ Does NOT modify any threshold, calibration file, or Holdout output.
 
 from __future__ import annotations
 
+import argparse
 import json
 import os
 import re
@@ -26,26 +27,42 @@ sys.path.insert(0, str(BENCH_DIR))
 
 import corpus  # noqa: E402
 import pareto  # noqa: E402
+import report_provenance  # noqa: E402
 import score as eval_score  # noqa: E402
 import scorer as bench_scorer  # noqa: E402
 
 _CONF_RE = re.compile(r"p=([0-9.]+),\s*margin=([0-9.]+)")
 
 
-def _score_run_criteria(run_name: str, split: str) -> str:
+def _score_run_criteria(run_name: str, split: str) -> dict[str, Any]:
     env = dict(os.environ)
     env["AGENT_LISTENING_EVAL_PAID_TIER"] = "1"
     proc = subprocess.run(
-        [sys.executable, str(EVAL_DIR_LOCAL / "score.py"), "--split", split, "--run", run_name],
+        [
+            sys.executable,
+            str(EVAL_DIR_LOCAL / "score.py"),
+            "--split",
+            split,
+            "--run",
+            run_name,
+            "--no-write",
+        ],
         capture_output=True,
         text=True,
         check=True,
         env=env,
     )
     data = json.loads(proc.stdout)
-    measured = [c for c in data["criteria"] if c["verdict"] != "not-measured"]
-    passed = sum(1 for c in measured if c["verdict"] == "pass")
-    return f"{passed}/{len(measured)}"
+    cs = data["criteria_summary"]
+    cov = data["coverage"]
+    if not cov["complete"] or cs.get("incomplete", 0) > 0 or cs.get("status") == "incomplete":
+        label = (
+            f"INCOMPLETE ({cov['scored']}/{cov['planned']} docs; "
+            f"{cs['passed']}/{cs['measured']} pass, {cs['incomplete']} incomplete, {cs['failed']} fail)"
+        )
+    else:
+        label = f"{cs['passed']}/{cs['measured']} measured ({cs['total']} total)"
+    return {"label": label, "summary": cs, "coverage": cov}
 
 
 def _holdout_choice_risk_coverage() -> dict[str, Any]:
@@ -131,39 +148,121 @@ def _holdout_choice_risk_coverage() -> dict[str, Any]:
     }
 
 
-def _transport_ledger(run_name: str) -> dict[str, Any]:
-    path = RUNS_DIR / run_name / "cache-ledger.jsonl"
-    if not path.is_file():
-        return {"present": False, "by_transport": {}, "cloud_usd": 0.0}
-    by_tr: dict[str, dict[str, Any]] = {}
-    cloud_usd = 0.0
-    for line in path.read_text(encoding="utf-8").splitlines():
-        if not line.strip():
-            continue
-        r = json.loads(line)
-        tr = str(r.get("transport") or "unknown")
-        u = r.get("usage") or {}
-        ui = int(u.get("input_tokens") or 0)
-        uo = int(u.get("output_tokens") or 0) + int(u.get("thought_tokens") or 0)
-        usd = 0.0 if tr == "openai-http" else (ui / 1e6 * 1.50 + uo / 1e6 * 7.50)
-        cloud_usd += usd
-        cur = by_tr.setdefault(
-            tr, {"calls": 0, "input_tokens": 0, "output_plus_thought": 0, "cloud_usd": 0.0}
-        )
-        cur["calls"] += 1
-        cur["input_tokens"] += ui
-        cur["output_plus_thought"] += uo
-        cur["cloud_usd"] = round(cur["cloud_usd"] + usd, 4)
-    return {"present": True, "by_transport": by_tr, "cloud_usd": round(cloud_usd, 4)}
+def _transport_ledger(
+    run_name: str,
+    *,
+    split: str = "all",
+    planned_slots: set[tuple[str, str]] | None = None,
+) -> dict[str, Any]:
+    info = pareto.summarize_ledger_for_split(
+        RUNS_DIR / run_name,
+        split,
+        planned_slots if planned_slots is not None else set(),
+    )
+    if not info["present"]:
+        return {
+            "present": False,
+            "attributable": False,
+            "scope": "none",
+            "by_transport": {},
+            "cloud_live_calls": 0,
+            "cloud_cache_hit_calls": 0,
+            "cloud_live_usd": 0.0,
+            "cloud_cache_hit_usd": 0.0,
+            "cloud_cold_equiv_usd": 0.0,
+            "cloud_usd": 0.0,
+        }
+    if info["attributable"] and isinstance(info["split_totals"], dict):
+        st = info["split_totals"]
+        return {
+            "present": True,
+            "attributable": True,
+            "scope": info["scope"],
+            "by_transport": st["by_transport"],
+            "cloud_live_calls": st["cloud_live_calls"],
+            "cloud_cache_hit_calls": st["cloud_cache_hit_calls"],
+            "cloud_live_usd": st["cloud_live_usd"],
+            "cloud_cache_hit_usd": st["cloud_cache_hit_usd"],
+            "cloud_cold_equiv_usd": st["cloud_cold_equiv_usd"],
+            "cloud_usd": st["cloud_usd"],
+        }
+    wr = info["whole_run_totals"]
+    return {
+        "present": True,
+        "attributable": False,
+        "scope": info["scope"],
+        "by_transport": {},
+        "cloud_live_calls": None,
+        "cloud_cache_hit_calls": None,
+        "cloud_live_usd": None,
+        "cloud_cache_hit_usd": None,
+        "cloud_cold_equiv_usd": None,
+        "cloud_usd": None,
+        "whole_run": wr,
+        "extra_slots_in_run": info.get("extra_slots_in_run", 0),
+    }
+
+
+def _format_report_cost_cells(row: dict[str, Any]) -> tuple[str, str, str]:
+    cold_usd = row["cloud_cold_equiv_usd"]
+    wr = row.get("whole_run_ledger")
+    if row.get("ledger_present") and not row.get("ledger_attributable", True):
+        if isinstance(wr, dict):
+            live_txt = f"unknown (whole-run \\${wr['cloud_live_usd']:.4f})"
+            cold_txt = f"\\${cold_usd:.4f} (split docs; whole-run \\${wr['cloud_cold_equiv_usd']:.4f})"
+            hits_txt = f"whole-run: {wr['cloud_live_calls']} / {wr['cloud_cache_hit_calls']}"
+        else:
+            live_txt = "unknown (whole-run)"
+            cold_txt = f"\\${cold_usd:.4f} (split docs)"
+            hits_txt = "unknown (whole-run)"
+        return live_txt, cold_txt, hits_txt
+    live_txt = f"\\${row['cloud_live_usd']:.4f}" if row.get("cloud_live_usd") is not None else "n/a"
+    cold_txt = f"\\${cold_usd:.4f}"
+    hits_txt = (
+        f"{row['cloud_live_calls']} / {row['cloud_cache_hit_calls']}" if row.get("ledger_present") else "n/a"
+    )
+    return live_txt, cold_txt, hits_txt
+
+
+def _load_and_validate_bench_artifacts(
+    src_dir: Path,
+    *,
+    historical_mode: bool = False,
+) -> dict[str, Any]:
+    return report_provenance.load_and_validate_bench_artifacts(
+        src_dir, repo_bench_dir=BENCH_DIR, historical_mode=historical_mode
+    )
+
+
+def _render_benchmark_sections(bundle: dict[str, Any]) -> list[str]:
+    return report_provenance.render_benchmark_sections(bundle)
 
 
 def main() -> None:
-    manifest = json.loads((BENCH_DIR / "manifest_v01.json").read_text(encoding="utf-8"))
-    contam = json.loads((BENCH_DIR / "contamination_matrix.json").read_text(encoding="utf-8"))
-    track_a = json.loads((BENCH_DIR / "results_track_a.json").read_text(encoding="utf-8"))
-    track_b = json.loads((BENCH_DIR / "results_track_b.json").read_text(encoding="utf-8"))
-    oracle = json.loads((BENCH_DIR / "oracle_ladder_results.json").read_text(encoding="utf-8"))
-    crc_cal = json.loads((BENCH_DIR / "crc_calibration_report.json").read_text(encoding="utf-8"))
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--bench-dir", default="", help="Directory holding benchmark JSON artifacts")
+    parser.add_argument(
+        "--out-dir",
+        default="",
+        help="Directory to write final_summary.json and FINAL_REPORT.md",
+    )
+    parser.add_argument(
+        "--historical-mode",
+        action="store_true",
+        help="Explicitly allow frozen/historical benchmark artifacts without v0.2 provenance binding",
+    )
+    args = parser.parse_args()
+
+    src_dir = Path(args.bench_dir) if args.bench_dir else BENCH_DIR
+    out_dir = Path(args.out_dir) if args.out_dir else BENCH_DIR
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    bundle = _load_and_validate_bench_artifacts(src_dir, historical_mode=args.historical_mode)
+    manifest = bundle["manifest"]
+    track_a = bundle["track_a"]
+    track_b = bundle["track_b"]
+    oracle = bundle["oracle"]
+    crc_cal = bundle["crc_cal"]
 
     all_cases = corpus.cases()
     holdout_runs = [
@@ -174,11 +273,17 @@ def main() -> None:
         ("hybrid-tier05 (20M + Cloud CRC)", "holdout-hybrid-tier05-v1"),
         ("hybrid-tier05 + Gemma4-12B + Cloud CRC", "holdout-hybrid-tier05-gemma4-v1"),
     ]
+    holdout_slots = {
+        (c["id"], cond) for c in all_cases if c["split"] == "holdout" for cond in c["conditions"]
+    }
     pareto_rows = [pareto._extract_run_row(lbl, rn, "holdout", all_cases) for lbl, rn in holdout_runs]
     for row in pareto_rows:
         rn = row["run"]
-        row["criteria_passed"] = _score_run_criteria(rn, "holdout")
-        row["ledger"] = _transport_ledger(rn)
+        crit_info = _score_run_criteria(rn, "holdout")
+        row["criteria_passed"] = crit_info["label"]
+        row["criteria_summary"] = crit_info["summary"]
+        row["coverage"] = crit_info["coverage"]
+        row["ledger"] = _transport_ledger(rn, split="holdout", planned_slots=holdout_slots)
 
     pilot_runs = [
         ("pilot-hybrid-cloud (v22)", "pilot-paid-hybrid-cloud-v22"),
@@ -191,27 +296,23 @@ def main() -> None:
 
     holdout_rc = _holdout_choice_risk_coverage()
 
-    zs = crc_cal["mlb_enhanced_track_a"]["zero_shot_physics"]["overall"]
-    gk = crc_cal["mlb_enhanced_track_a"]["groupkfold_calibrated"]["overall"]
-    mert = track_b["models"]["mert-v2-30s"]
-    muq = track_b["models"]["muq-large-msd-iter"]
-    mert_cal = mert["musiclistenbench"]["weighted_probe_calibrated"]["overall"]
-    muq_cal = muq["musiclistenbench"]["weighted_probe_calibrated"]["overall"]
-    fus_mert = track_b["fusions_nc"]["track_a_plus_mert-v2-30s"]["overall"]
-
     mn_on = track_a["musicnet_clean_amt"]["mean_onset_f1"]
     mn_oo = track_a["musicnet_clean_amt"]["mean_onset_offset_f1"]
-    mn_ov = track_a["musicnet_clean_amt"]["mean_overlap_ratio"]
     ur_on = track_a["urmp_contaminated_amt"]["mean_onset_f1"]
     ur_oo = track_a["urmp_contaminated_amt"]["mean_onset_offset_f1"]
-    ur_ov = track_a["urmp_contaminated_amt"]["mean_overlap_ratio"]
 
     summary = {
+        "historical_mode": bool(args.historical_mode),
         "benchmark_v01": {
             "manifest_sha256": manifest["manifest_sha256"],
+            "split_method": manifest.get("split_method"),
             "total_samples": manifest["total_samples"],
             "unique_audio_files": manifest["unique_audio_files"],
             "group_kfold_verified": manifest["group_kfold_verified"],
+            "track_a_provenance": crc_cal.get("provenance"),
+            "track_a_zero_shot_source": bundle["track_a_source"],
+            "track_b_certified_recomputed": bool(track_b.get("certified_recomputed")),
+            "track_b_provenance_status": track_b.get("provenance_status"),
         },
         "contamination_delta": {
             "clean_musicnet_onset_f1": mn_on,
@@ -227,185 +328,12 @@ def main() -> None:
         "oracle_ladder": oracle["levels"],
         "oracle_error_attribution": oracle["error_attribution"],
     }
-    (BENCH_DIR / "final_summary.json").write_text(
+    (out_dir / "final_summary.json").write_text(
         json.dumps(summary, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
     )
 
-    base_usd = pareto_rows[0]["cloud_usd"]
-    det_mat = contam["matrix"]["dettato-v2.0.1"]
-    muse_all_pct = track_a["muse"]["all_24"]["accuracy"]["rate"] * 100
-    muse_ho_pct = track_a["muse"]["holdout_locked_18"]["accuracy"]["rate"] * 100
-    pb_pct = track_a["pitchbench"]["overall"]["rate"] * 100
-
-    lines: list[str] = [
-        "# Tier 0.5 Neural-Symbolic Frontend + Conformal Risk Control (CRC) — Empirical Report",
-        "",
-        "## 1. Executive Summary & Honest Stop-Loss Verdict",
-        "",
-        (
-            f"- **Benchmark v0.1 (Stage 1, leak-proof)**: `{manifest['total_samples']}` samples "
-            f"across 7 datasets (`{manifest['unique_audio_files']}` unique audio files, "
-            f"`manifest_sha256={manifest['manifest_sha256'][:16]}...`, "
-            "`GroupKFold(5)` zero recording overlap verified)."
-        ),
-        (
-            "- **Pure Local (`$0` Cloud) Leap (Stages 2 & 3)**: Commercial-safe 20M Tier 0.5 "
-            "frontend (`Dettato 20M` Apache-2.0 + `Beat This!` MIT + DSP) achieves:"
-        ),
-        (
-            f"  - **MUSE**: `{muse_all_pct:.1f}%` overall (23/24) and "
-            f"**{muse_ho_pct:.1f}% (17/18)** on locked Holdout "
-            "(vs. 85% target, Cloud Gemini 4 `83.3%`, 30B `Qwen3-Omni` pilot `33.3%`)."
-        ),
-        (
-            f"  - **MusicListenBench (640 clips / 320 FLIP+STAY pairs)**: Zero-shot joint "
-            f"`{zs['joint_consistency']['rate'] * 100:.1f}%`, recording-grouped `GroupKFold(5)` "
-            f"calibrated + Temperature-Scaled **`{gk['joint_consistency']['rate'] * 100:.1f}%`** "
-            f"(Acc `{gk['overall']['rate'] * 100:.1f}%`, ECE `{gk['calibration']['ece_uniform']:.4f}`, "
-            f"Brier `{gk['calibration']['brier']:.4f}`, "
-            f"AURC `{crc_cal['mlb_risk_coverage']['aurc']:.4f}`; vs. 75% target)."
-        ),
-        (
-            f"  - **PitchBench (zero-shot, 120 clips)**: **`{pb_pct:.1f}%`** (111/120), "
-            "beating 632M `MERT-v2-30s` probe (`18.3%`) and 310M `MuQ` probe (`13.3%`)."
-        ),
-        "- **100-Slot Locked Holdout Blind Results (ZERO tuning on Holdout)**:",
-        (
-            "  - `holdout-local-tier05-v1` (`$0.0000` cloud, zero LLM): **12/13 pass**, "
-            "`choice/H 35/45 (77.8%)` (85.4% on 41 answered; 4 open-vocabulary organology slots "
-            "honestly abstained), `MUSE 17/18 (94.4%)` — beating 30B `Qwen3-Omni` hybrid "
-            "(`33/45 = 73.3%` at `$0.6081`) at `$0`."
-        ),
-        (
-            "  - `holdout-hybrid-tier05-v1` (20M sidecar + Cloud CRC, zero local LLM): "
-            "**13/13 PASS**, `choice/H 39/45 (86.7%, +4.5 pp over baseline)`, "
-            "`MUSE 17/18 (94.4%)`, **`$0.2151` (4.01x cost reduction)**, only 12/100 cloud slots."
-        ),
-        (
-            "  - `holdout-hybrid-tier05-gemma4-v1` (20M sidecar + local `gemma-4-12B-it` Q8 "
-            "+ Cloud CRC): **13/13 PASS**, `choice/H 39/45 (86.7%)`, `MUSE 17/18 (94.4%)`, "
-            "**`$0.1076` (8.02x cost reduction)**, only **3/100** slots escalating to "
-            "`gemini-4-hydrogen`."
-        ),
-        (
-            "- **Honest Stop-Loss on the `$0.086` (10x) Target**: Stopping at the verified "
-            "**`$0.1076` (8.02x)** Pareto knee (`+$0.0216` above `$0.086`). Exact "
-            "`cache-ledger.jsonl` attribution proves the irreducible floor:"
-        ),
-        (
-            "  1. `$0.0541` (50.3%): 26 `decisions-http` calls (0 output tokens) performing "
-            "pre-screen and post-atomic verification that caught all 3 local-LLM failures "
-            "(`world-guqin-ask-family`, `world-pelog-ask-family`, `world-slendro-hear`)."
-        ),
-        (
-            "  2. `$0.0535` (49.7%): ONLY 3 `gemini-4-hydrogen` calls across 100 slots — all "
-            "open-vocabulary non-Western cultural organology/prose (`world-pelog` `$0.0148`, "
-            "`world-guqin` `$0.0141`, `world-slendro-hear` `$0.0246`)."
-        ),
-        "",
-        "## 2. Stage 1 — Contamination Matrix & License Audit",
-        "",
-        "| Dataset | Protocol | `Dettato 20M` Status | License | Commercial-Safe |",
-        "|---|---|---|---|---|",
-    ]
-    for ds_name, meta in contam["datasets"].items():
-        status_det = det_mat.get(ds_name, "CLEAN")
-        comm_txt = "Yes" if meta["commercial_ok"] else "No (NC/Research)"
-        lines.append(f"| {ds_name} | {meta['protocol']} | {status_det} | {meta['license']} | {comm_txt} |")
-
-    lines += [
-        "",
-        "**Empirical Contamination Inflation (`mir_eval` + `JAMS`):**",
-        f"- Clean `MusicNet` (`n=10`): Onset F1 = `{mn_on:.4f}`, "
-        f"Onset+Offset F1 = `{mn_oo:.4f}`, Overlap = `{mn_ov:.4f}`.",
-        f"- Contaminated `URMP` (`n=6`, **isolated**): Onset F1 = `{ur_on:.4f}`, "
-        f"Onset+Offset F1 = `{ur_oo:.4f}`, Overlap = `{ur_ov:.4f}`.",
-        (
-            f"- **Measured inflation**: `+{ur_on - mn_on:.4f}` Onset F1, "
-            f"`+{ur_oo - mn_oo:.4f}` Onset+Offset F1 — confirming URMP must never be mixed "
-            "into clean AMT reporting."
-        ),
-        "",
-        "## 3. Stage 2 — Dual-Track Capability, Calibration (ECE/Brier), Cost & License Matrix",
-        "",
-        (
-            "| Model / Track | Params | License | MLB Acc | MLB Joint (FLIP/STAY) | "
-            "MLB ECE (Cal.) | MLB Brier | MUSE Holdout | PitchBench | Cloud USD | Admitted? |"
-        ),
-        "|---|---|---|---:|---:|---:|---:|---:|---:|---:|---|",
-        (
-            f"| Track A: `Dettato` + `Beat This!` + DSP (Zero-Shot) | ~24M | Apache-2.0 / MIT | "
-            f"{zs['overall']['rate'] * 100:.1f}% | {zs['joint_consistency']['rate'] * 100:.1f}% | "
-            f"{zs['calibration']['ece_uniform']:.4f} | {zs['calibration']['brier']:.4f} | "
-            "94.4% (17/18) | 92.5% (111/120) | \\$0.00 | **YES (Production)** |"
-        ),
-        (
-            f"| Track A: Same + `GroupKFold(5)` Calibrated | ~24M | Apache-2.0 / MIT | "
-            f"{gk['overall']['rate'] * 100:.1f}% | {gk['joint_consistency']['rate'] * 100:.1f}% | "
-            f"{gk['calibration']['ece_uniform']:.4f} | {gk['calibration']['brier']:.4f} | "
-            "94.4% (17/18) | 92.5% (111/120) | \\$0.00 | **YES (CRC Cal.)** |"
-        ),
-        (
-            f"| Track B: `MERT-v2-30s` (24L Weighted Probe + TS) | 632M | CC-BY-NC-4.0 | "
-            f"{mert_cal['overall']['rate'] * 100:.1f}% | "
-            f"{mert_cal['joint_consistency']['rate'] * 100:.1f}% | "
-            f"{mert_cal['calibration']['ece_uniform']:.4f} | "
-            f"{mert_cal['calibration']['brier']:.4f} | "
-            f"{mert['muse_pilot6_to_holdout18']['holdout_18_accuracy']['rate'] * 100:.1f}% (13/18) | "
-            f"{mert['pitchbench']['overall']['rate'] * 100:.1f}% (22/120) | "
-            "\\$0.00 (0.19 CU) | NO (NC, weaker) |"
-        ),
-        (
-            f"| Track B: `MuQ-large-msd-iter` (13L Weighted Probe + TS) | 310M | CC-BY-NC-4.0 | "
-            f"{muq_cal['overall']['rate'] * 100:.1f}% | "
-            f"{muq_cal['joint_consistency']['rate'] * 100:.1f}% | "
-            f"{muq_cal['calibration']['ece_uniform']:.4f} | "
-            f"{muq_cal['calibration']['brier']:.4f} | "
-            f"{muq['muse_pilot6_to_holdout18']['holdout_18_accuracy']['rate'] * 100:.1f}% (8/18) | "
-            f"{muq['pitchbench']['overall']['rate'] * 100:.1f}% (16/120) | "
-            "\\$0.00 (0.19 CU) | NO (NC, weaker) |"
-        ),
-        (
-            f"| Track A + `MERT-v2-30s` NC Fusion | 656M | CC-BY-NC-4.0 | "
-            f"{fus_mert['overall']['rate'] * 100:.1f}% | "
-            f"{fus_mert['joint_consistency']['rate'] * 100:.1f}% | "
-            f"{fus_mert['calibration']['ece_uniform']:.4f} | "
-            f"{fus_mert['calibration']['brier']:.4f} | "
-            "n/a | n/a | \\$0.00 | NO (+0.6 pp, loses Apache-2.0) |"
-        ),
-        (
-            "| `MuScriptor/muscriptor-small` | 1.3B | CC-BY-NC-4.0 (Gated) | "
-            "— | — | — | — | — | — | — | SKIPPED (Gated/NC) |"
-        ),
-        (
-            "| Prior Local `Qwen3-Omni-30B-A3B` | 30B | Apache-2.0 | "
-            "— | — | — | — | 33.3% (2/6 pilot) | — | \\$0.00 | Superseded by 20M Tier 0.5 |"
-        ),
-        "",
-        "## 4. Four-Level Oracle Modality Ablation Ladder (Bach10, n=4 / 16 QA)",
-        "",
-        (
-            "| Level | `mir_eval` Onset F1 | Onset+Offset F1 | QA Acc | "
-            "Articulation ID | ECE | Brier | Error Attribution |"
-        ),
-        "|---|---:|---:|---:|---:|---:|---:|---|",
-    ]
-    notes_oracle = {
-        "L0_raw_mix_dsp": "Polyphonic F0 collapse without AMT",
-        "L1_tier05_mix_events": "Solves count/register; residual ArtID wall = mix crosstalk",
-        "L2_stems_events": "Stems eliminate 100% of residual QA/ArtID gap (+25% QA, -0.381 Brier)",
-        "L3_oracle_score_midi": "Upper bound; proves symbolic reasoning is exact",
-    }
-    for lvl_key, lvl in oracle["levels"].items():
-        qa = lvl["qa_accuracy"]
-        art = lvl["articulation_id"]
-        cal = lvl["calibration"]
-        lines.append(
-            f"| `{lvl_key}` | {lvl['amt_onset_f1']:.3f} | {lvl['amt_onset_offset_f1']:.3f} | "
-            f"{qa['k']}/{qa['n']} ({qa['rate'] * 100:.1f}%) | "
-            f"{art['k']}/{art['n']} | "
-            f"{cal['ece_uniform']:.3f} | {cal['brier']:.3f} | {notes_oracle.get(lvl_key, '')} |"
-        )
+    base_usd = pareto_rows[0]["cloud_cold_equiv_usd"]
+    lines: list[str] = _render_benchmark_sections(bundle)
 
     sha_crc = "0e9f5508d7fde277054db3e7e4cab7e88244c3f4ac4eda65cb59f43bf25ec006"
     sha_whl = "3062665b857900dd891aec5195785a4c71581a6d496199d06f11c1da8768f82d"
@@ -423,30 +351,40 @@ def main() -> None:
         "",
         (
             "| System / Preset | Criteria | Valid | change/H | change/CB | "
-            "choice/H | MUSE | Null FP | Cloud USD | Cost Factor |"
+            "choice/H | MUSE | Null FP | Live Cloud USD | Cold-Equiv USD | "
+            "Cloud Live / Hits | Cold Cost Factor |"
         ),
-        "|---|---|---|---|---|---|---|---|---:|---:|",
+        "|---|---|---|---|---|---|---|---|---:|---:|---:|---:|",
     ]
     for r in pareto_rows:
-        usd = r["cloud_usd"]
-        factor = "inf (\\$0)" if usd == 0 else f"{base_usd / usd:.2f}x"
+        cold_usd = r["cloud_cold_equiv_usd"]
+        live_usd_txt, cold_usd_txt, live_hits = _format_report_cost_cells(r)
+        valid_cell = r["valid_docs"] if r.get("complete") else f"{r['valid_docs']} (INCOMPLETE)"
+        if cold_usd == 0:
+            factor = "inf (\\$0)"
+        elif base_usd:
+            factor = f"{base_usd / cold_usd:.2f}x"
+        else:
+            factor = "n/a"
         lines.append(
-            f"| {r['label']} | **{r['criteria_passed']}** | {r['valid_docs']} | {r['change_H']} | "
+            f"| {r['label']} | **{r['criteria_passed']}** | {valid_cell} | {r['change_H']} | "
             f"{r['change_CB']} | {r['choice_H']} | {r['muse_contour']} | {r['null_fp']} | "
-            f"\\${usd:.4f} | {factor} |"
+            f"{live_usd_txt} | {cold_usd_txt} | {live_hits} | {factor} |"
         )
 
     lines += [
         "",
         "### Pilot Calibration Verification (24 Slots)",
         "",
-        "| Pilot System | Valid | change/H | choice/H | MUSE | Null FP | Cloud USD |",
-        "|---|---|---|---|---|---|---:|",
+        "| Pilot System | Valid | change/H | choice/H | MUSE | Null FP | Live Cloud USD | Cold-Equiv USD |",
+        "|---|---|---|---|---|---|---:|---:|",
     ]
     for r in pilot_rows:
+        p_live, p_cold, _ = _format_report_cost_cells(r)
+        p_valid = r["valid_docs"] if r.get("complete") else f"{r['valid_docs']} (INCOMPLETE)"
         lines.append(
-            f"| {r['label']} | {r['valid_docs']} | {r['change_H']} | {r['choice_H']} | "
-            f"{r['muse_contour']} | {r['null_fp']} | \\${r['cloud_usd']:.4f} |"
+            f"| {r['label']} | {p_valid} | {r['change_H']} | {r['choice_H']} | "
+            f"{r['muse_contour']} | {r['null_fp']} | {p_live} | {p_cold} |"
         )
 
     lines += [
@@ -503,8 +441,8 @@ def main() -> None:
         "",
     ]
 
-    (BENCH_DIR / "FINAL_REPORT.md").write_text("\n".join(lines), encoding="utf-8")
-    print(f"Wrote {BENCH_DIR / 'FINAL_REPORT.md'} and {BENCH_DIR / 'final_summary.json'}")
+    (out_dir / "FINAL_REPORT.md").write_text("\n".join(lines), encoding="utf-8")
+    print(f"Wrote {out_dir / 'FINAL_REPORT.md'} and {out_dir / 'final_summary.json'}")
 
 
 if __name__ == "__main__":

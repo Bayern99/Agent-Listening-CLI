@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import shlex
 import stat
 import subprocess
 import sys
@@ -19,10 +20,9 @@ import corpus
 
 
 def _write_fake_gemini_cli(tmp_path: Path, counter_file: Path) -> Path:
-    script = tmp_path / "fake-gemini-api"
-    script.write_text(
-        f"""#!{sys.executable}
-import json, pathlib, sys
+    py_script = tmp_path / "fake-gemini-api.py"
+    py_script.write_text(
+        f"""import json, pathlib, sys
 args = sys.argv[1:]
 if args == ["--version"]:
     print("gemini-api 0.4.6")
@@ -49,6 +49,11 @@ out = {{
 }}
 print(json.dumps(out))
 """,
+        encoding="utf-8",
+    )
+    script = tmp_path / "fake-gemini-api"
+    script.write_text(
+        f'#!/bin/sh\nexec {shlex.quote(sys.executable)} {shlex.quote(str(py_script))} "$@"\n',
         encoding="utf-8",
     )
     script.chmod(script.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)

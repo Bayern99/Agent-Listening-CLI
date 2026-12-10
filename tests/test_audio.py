@@ -207,7 +207,11 @@ def test_signal_difference_advanced_b_regions_in_a_time(tmp_path):
     assert m.result["lag_s"] == pytest.approx(-0.3, abs=0.05), m.result
     regions = m.result["regions"]
     assert any(r["start"] <= 1.25 and r["end"] >= 1.45 for r in regions), regions
-    assert all("only_in" not in r or r["start"] > 0.2 for r in regions)
+    # The trimmed 0.0-0.3 s audible intro in A is reported as an audible A-only head bounded within A.
+    only_a = [r for r in regions if r.get("only_in") == "A"]
+    assert only_a and all(
+        0.0 <= r["start"] < r["end"] <= 0.35 and r.get("position") == "head" for r in only_a
+    )
 
 
 def test_signal_difference_residual_floor_in_near_silence(tmp_path):
@@ -279,6 +283,17 @@ def test_describe_spectrum_centroid(tmp_path):
     out = {m.kind: m.result for m in audio.describe(inp, (0.0, 1.0), ("spectrum",))}
     centroid = np.mean([w["centroid_hz"] for w in out["spectrum"]["windows"]])
     assert centroid == pytest.approx(1000.0, rel=0.15)
+
+
+@pytest.mark.parametrize("seconds", [1, 2])
+def test_stereo_profile_balance_floor_is_independent_of_recording_length(tmp_path, seconds):
+    sr = 16000
+    left = 0.3 * np.sin(2 * np.pi * 440 * np.arange(seconds * sr) / sr)
+    path = tmp_path / "left-only.wav"
+    sf.write(path, np.column_stack((left, np.zeros_like(left))), sr, subtype="FLOAT")
+    stereo = audio.acoustic_profile(_id(path)).result["stereo"]
+    assert stereo["lr_balance_db"] == 106.5
+    assert stereo["side_mid_db"] == 0.0
 
 
 def test_describe_mono_stereo_unavailable(tmp_path):
@@ -1037,3 +1052,405 @@ def test_select_roi_spans_silence_and_boundaries(tmp_path):
     write_wav(ps, np.zeros((60 * sr, 1)), sr)
     spans_s = audio.select_roi_spans(_id(ps), max_spans=2, window_s=15.0)
     assert len(spans_s) == 2 and spans_s[1][0] >= spans_s[0][1]
+
+
+def _burst_signal(sr: int = 24000, seconds: float = 6.0) -> np.ndarray:
+    rng = np.random.default_rng(222)
+    t = np.arange(int(seconds * sr)) / sr
+    sig = np.zeros(t.size)
+    for start, end, freq in (
+        (0.2, 0.60, 330),
+        (0.81, 1.22, 500),
+        (1.27, 1.92, 430),
+        (2.41, 3.45, 610),
+        (3.61, 5.17, 740),
+    ):
+        mask = (t >= start) & (t < end)
+        ramp = np.minimum(np.minimum((t[mask] - start) * 25.0, (end - t[mask]) * 25.0), 1.0)
+        sig[mask] = 0.45 * np.sin(2.0 * np.pi * freq * t[mask]) * ramp
+    sig += 0.012 * rng.normal(size=t.size) * (np.abs(sig) > 0)
+    return sig
+
+
+def test_signal_difference_antiphase_multichannel_and_polarity_controls(tmp_path: Path) -> None:
+    """Anti-phase stereo, channel-count mismatch, and ch3-4 edits are detected; polarity flips stay quiet."""
+    sr = 24000
+    sig = _burst_signal(sr)
+    z = np.zeros_like(sig)
+    wide = np.column_stack([sig, -sig])
+    silent2 = np.column_stack([z, z])
+
+    def run_pair(name: str, a_arr: np.ndarray, b_arr: np.ndarray) -> dict[str, object]:
+        pa = tmp_path / f"{name}_a.wav"
+        pb = tmp_path / f"{name}_b.wav"
+        sf.write(str(pa), a_arr, sr, subtype="PCM_24")
+        sf.write(str(pb), b_arr, sr, subtype="PCM_24")
+        return audio.signal_difference(_id(pa, "A", "before"), _id(pb, "B", "after")).result
+
+    r_sil = run_pair("side_sil", silent2, wide)
+    assert r_sil["audible_change"] is True and r_sil["diagnoses"]
+    assert r_sil["diagnoses"][0]["aspect"] == "texture"
+
+    r_ms = run_pair("side_mono_st", z[:, None], wide)
+    assert r_ms["audible_change"] is True and r_ms["diagnoses"]
+
+    r_gain = run_pair("gain_side", wide, 0.5 * wide)
+    assert r_gain["audible_change"] is True
+    assert r_gain["diagnoses"][0]["change_kind"] == "dynamics"
+    assert r_gain["stereo"]["max_ms_diff_db"] == 0.0
+
+    ch4_a = np.column_stack([sig, sig, z, z])
+    ch4_b = np.column_stack([sig, sig, sig, -sig])
+    r_ch4 = run_pair("ch4", ch4_a, ch4_b)
+    assert r_ch4["audible_change"] is True and r_ch4["diagnoses"]
+
+    # Negative controls: pure polarity inversions and mono vs identical dual-mono
+    r_inv = run_pair("inv_side", wide, -wide)
+    assert r_inv["audible_change"] is False and r_inv["diagnoses"] == []
+
+    r_inv4 = run_pair("inv_ch4", ch4_b, -ch4_b)
+    assert r_inv4["audible_change"] is False and r_inv4["diagnoses"] == []
+
+    r_dual = run_pair("mono_vs_dual", sig[:, None], np.column_stack([sig, sig]))
+    assert r_dual["audible_change"] is False and r_dual["diagnoses"] == []
+
+
+def test_signal_difference_subbass_40hz_and_polarity_control(tmp_path: Path) -> None:
+    """Audible 30-50 Hz sub-bass vs silence is detected; 40 Hz polarity inversion stays quiet."""
+    sr = 24000
+    t = np.arange(2 * sr) / sr
+    zeros = np.zeros_like(t)
+    for freq in (30.0, 35.0, 40.0, 45.0, 50.0):
+        tone = 0.5 * np.sin(2.0 * np.pi * freq * t)
+        pa, pb = tmp_path / f"sub{int(freq)}_a.wav", tmp_path / f"sub{int(freq)}_b.wav"
+        sf.write(str(pa), zeros, sr, subtype="PCM_24")
+        sf.write(str(pb), tone, sr, subtype="PCM_24")
+        res = audio.signal_difference(_id(pa, "A", "before"), _id(pb, "B", "after")).result
+        assert res["audible_change"] is True and res["diagnoses"], freq
+
+    t40 = 0.5 * np.sin(2.0 * np.pi * 40.0 * t)
+    pa40, pb40 = tmp_path / "p40_a.wav", tmp_path / "p40_b.wav"
+    sf.write(str(pa40), t40, sr, subtype="PCM_24")
+    sf.write(str(pb40), -t40, sr, subtype="PCM_24")
+    res_flip = audio.signal_difference(_id(pa40, "A", "before"), _id(pb40, "B", "after")).result
+    assert res_flip["audible_change"] is False and res_flip["diagnoses"] == []
+
+
+def test_signal_difference_short_35ms_and_trailing_tail_bounds(tmp_path: Path) -> None:
+    """35 ms files and 35 ms trailing tails are detected without exceeding file duration."""
+    sr = 24000
+    sig = _burst_signal(sr)
+    span = round(0.035 * sr)
+    short = 0.7 * np.sin(2.0 * np.pi * 780.0 * np.arange(span) / sr) * np.hanning(span)
+
+    pa, pb = tmp_path / "short_a.wav", tmp_path / "short_b.wav"
+    sf.write(str(pa), np.zeros(span), sr, subtype="PCM_24")
+    sf.write(str(pb), short, sr, subtype="PCM_24")
+    ia, ib = _id(pa, "A", "before"), _id(pb, "B", "after")
+    r_short = audio.signal_difference(ia, ib).result
+    assert r_short["audible_change"] is True and r_short["diagnoses"]
+    assert all(0.0 <= r["start"] < r["end"] <= ia.format.duration_s for r in r_short["regions"])
+
+    # Polarity flip of 35 ms tone stays quiet
+    pc = tmp_path / "short_neg.wav"
+    sf.write(str(pc), -short, sr, subtype="PCM_24")
+    r_short_flip = audio.signal_difference(ib, _id(pc, "C", "after")).result
+    assert r_short_flip["audible_change"] is False and r_short_flip["diagnoses"] == []
+
+    # Final 35 ms of a 3.035 s file
+    j = 3 * sr
+    pad_a = sig[: j + span].copy()
+    pad_a[j:] = 0.0
+    end_b = sig[: j + span].copy()
+    end_b[j:] = short
+    pfa, pfb = tmp_path / "fin_a.wav", tmp_path / "fin_b.wav"
+    sf.write(str(pfa), pad_a, sr, subtype="PCM_24")
+    sf.write(str(pfb), end_b, sr, subtype="PCM_24")
+    ifa, ifb = _id(pfa, "A", "before"), _id(pfb, "B", "after")
+    r_fin = audio.signal_difference(ifa, ifb).result
+    assert r_fin["audible_change"] is True and r_fin["diagnoses"]
+    assert any(r["start"] >= 2.95 and r["end"] <= ifa.format.duration_s for r in r_fin["regions"])
+    assert all(0.0 <= d["start"] < d["end"] <= ifa.format.duration_s for d in r_fin["diagnoses"])
+
+
+def test_signal_difference_lag_heads_tails_and_silent_padding(tmp_path: Path) -> None:
+    """Bidirectional lag heads/tails distinguish audible additions from digital silence and stay in bounds."""
+    sr = 24000
+    sig = _burst_signal(sr)
+    shift_n = round(0.4 * sr)
+    delayed = np.concatenate([np.zeros(shift_n), sig[:-shift_n]])
+    intro = delayed.copy()
+    t_in = np.arange(shift_n) / sr
+    intro[:shift_n] = 0.7 * np.sin(2.0 * np.pi * 985.0 * t_in) * np.hanning(shift_n)
+
+    def run(name: str, a_arr: np.ndarray, b_arr: np.ndarray) -> tuple[audio.Input, audio.Input, dict]:
+        pa, pb = tmp_path / f"{name}_a.wav", tmp_path / f"{name}_b.wav"
+        sf.write(str(pa), a_arr, sr, subtype="PCM_24")
+        sf.write(str(pb), b_arr, sr, subtype="PCM_24")
+        ia, ib = _id(pa, "A", "before"), _id(pb, "B", "after")
+        return ia, ib, audio.signal_difference(ia, ib).result
+
+    # 1. Equal-length file with audible 0.4 s intro in B (positive lag)
+    _ia, ib, r_intro = run("intro", sig, intro)
+    assert r_intro["lag_s"] == pytest.approx(0.4, abs=0.02)
+    assert r_intro["audible_change"] is True
+    only_b = [r for r in r_intro["regions"] if r.get("only_in") == "B"]
+    assert only_b and only_b[0]["position"] == "head" and 0.0 <= only_b[0]["start"] < only_b[0]["end"] <= 0.45
+    assert not any(r.get("only_in") == "A" for r in r_intro["regions"])
+    assert all(0.0 <= d["start"] < d["end"] <= ib.format.duration_s for d in r_intro["diagnoses"])
+
+    # 2. Equal-length file with 0.4 s silence shift (both unmatched ends silent -> no audible change)
+    _, _, r_sil_shift = run("sil_shift", sig, delayed)
+    assert r_sil_shift["lag_s"] == pytest.approx(0.4, abs=0.02)
+    assert r_sil_shift["audible_change"] is False and r_sil_shift["regions"] == []
+
+    # 3. 1.0 s digital silence appended to B -> duration_diff_s recorded, NOT an audible change
+    _, _, r_pad = run("sil_pad", sig, np.concatenate([sig, np.zeros(sr)]))
+    assert r_pad["audible_change"] is False
+    assert r_pad["regions"] == [] and r_pad["diagnoses"] == []
+    assert r_pad["duration_diff_s"] == pytest.approx(1.0, abs=1e-3)
+    assert any(
+        u["input"] == "B" and u["position"] == "tail" and u["audible"] is False
+        for u in r_pad["unmatched_ends"]
+    )
+
+    # 4. Audible 1.0 s tail appended to B -> detected as B tail bounded within B
+    tail_tone = 0.3 * np.sin(2.0 * np.pi * 660.0 * np.arange(sr) / sr)
+    _, ib_t, r_tail = run("aud_tail", sig, np.concatenate([sig, tail_tone]))
+    assert r_tail["audible_change"] is True
+    b_tails = [r for r in r_tail["regions"] if r.get("only_in") == "B" and r.get("position") == "tail"]
+    assert b_tails and 6.0 <= b_tails[0]["start"] < b_tails[0]["end"] <= ib_t.format.duration_s
+
+
+def test_signal_difference_long_span_no_center_extrapolation(tmp_path: Path) -> None:
+    """30 s volume flip (-6/+6/-6 dB) never extrapolates center +6 dB uniformly across 0-30 s."""
+    sr = 16000
+    rng = np.random.default_rng(77)
+    t = np.arange(30 * sr) / sr
+    a = sum(0.03 * np.sin(2.0 * np.pi * f * t) for f in (119, 227, 434, 885, 1505, 2019))
+    a *= 0.65 + 0.35 * np.sin(2.0 * np.pi * 1.1 * t) ** 2
+    a += rng.normal(0.0, 0.002, size=t.size)
+    b_flip = a * np.where((t >= 8.0) & (t < 22.0), 2.0, 0.5)
+
+    pa, pb = tmp_path / "vf_a.wav", tmp_path / "vf_b.wav"
+    sf.write(str(pa), a, sr, subtype="PCM_24")
+    sf.write(str(pb), b_flip, sr, subtype="PCM_24")
+    ia, ib = _id(pa, "A", "before"), _id(pb, "B", "after")
+    r_ab = audio.signal_difference(ia, ib).result
+    r_ba = audio.signal_difference(ib, ia).result
+    diags = r_ab["diagnoses"]
+    assert not any("0.00-30.00 s" in d["summary"] and "Uniform" in d["summary"] for d in diags), diags
+    assert len(diags) == 3
+    assert "quieter" in diags[0]["summary"] and diags[0]["end"] <= 9.0
+    assert "louder" in diags[1]["summary"] and diags[1]["start"] >= 7.0 and diags[1]["end"] <= 23.0
+    assert "quieter" in diags[2]["summary"] and diags[2]["start"] >= 21.0
+    assert [d["aspect"] for d in r_ab["diagnoses"]] == [d["aspect"] for d in r_ba["diagnoses"]]
+
+    # Truly uniform +6 dB across 30 s remains uniform dynamics
+    pu = tmp_path / "vu_b.wav"
+    sf.write(str(pu), a * 2.0, sr, subtype="PCM_24")
+    r_uni = audio.signal_difference(ia, _id(pu, "B", "after")).result
+    assert len(r_uni["diagnoses"]) == 1
+    assert r_uni["diagnoses"][0]["change_kind"] == "dynamics"
+    assert "Uniform" in r_uni["diagnoses"][0]["summary"]
+
+    # Rapid multi-flip (> 4 segments) downgrades to honest time-varying medium/voi=True
+    b_lfo = a * np.where((t.astype(int) // 3) % 2 == 0, 2.0, 0.5)
+    pl = tmp_path / "vl_b.wav"
+    sf.write(str(pl), b_lfo, sr, subtype="PCM_24")
+    r_lfo = audio.signal_difference(ia, _id(pl, "B", "after")).result
+    assert r_lfo["diagnoses"]
+    assert all("Uniform" not in d["summary"] for d in r_lfo["diagnoses"])
+    assert any(d["voi"] is True and d["confidence"] == "medium" for d in r_lfo["diagnoses"])
+
+
+def test_select_difference_span_coverage_and_truncation() -> None:
+    """select_difference_span covers all nearby regions and flags omitted regions when > max_s."""
+    # Multi-region case like Bach10-05 (9.0-9.3 weak + 10.9-14.0 strong + 14.5-14.85)
+    diff_near = {
+        "regions": [
+            {"start": 9.0, "end": 9.3, "peak_db": -29.5},
+            {"start": 10.9, "end": 14.0, "peak_db": -17.9},
+            {"start": 14.5, "end": 14.85, "peak_db": -28.4},
+        ],
+        "erb": {
+            "available": True,
+            "regions": [{"start": 10.5, "end": 13.7, "peak_db": 5.5}],
+        },
+    }
+    hint = audio.select_difference_span(diff_near, 35.8, pad_s=2.0, max_s=30.0)
+    assert hint["span"] == [7.0, 16.85]
+    assert hint["truncated"] is False
+    assert hint["coverage_fraction"] == 1.0
+    assert hint["omitted_regions"] == []
+
+    # Far-apart regions exceeding max_s: prefers higher-energy window and reports omitted regions
+    diff_far = {
+        "regions": [
+            {"start": 2.0, "end": 3.0, "peak_db": -29.0},
+            {"start": 50.0, "end": 60.0, "peak_db": -10.0},
+        ],
+    }
+    hint_far = audio.select_difference_span(diff_far, 70.0, pad_s=2.0, max_s=30.0)
+    assert hint_far["truncated"] is True
+    assert hint_far["span"][0] <= 50.0 and hint_far["span"][1] >= 60.0
+    assert hint_far["omitted_regions"] == [{"start": 2.0, "end": 3.0}]
+    assert 0.0 < hint_far["coverage_fraction"] < 1.0
+
+    partial = audio.select_difference_span({"regions": [{"start": 0.0, "end": 33.0}]}, 33.0)
+    assert partial["span"] == [0.0, 30.0]
+    assert partial["covered_regions"] == 0
+    assert partial["truncated"] is True
+    assert partial["omitted_regions"] == [{"start": 30.0, "end": 33.0}]
+
+
+@pytest.mark.parametrize("n_samples", [192, 20])
+def test_short_unmatched_tail_measures_audio_and_silence(tmp_path: Path, n_samples: int) -> None:
+    sr = 48000
+    t = np.arange(sr) / sr
+    prefix = 0.3 * np.sin(2 * np.pi * (220 * t + 80 * t**2)) * np.sin(np.pi * t) ** 2
+    burst = 0.8 * np.sin(2 * np.pi * 2200 * np.arange(n_samples) / sr) * np.hanning(n_samples)
+    ref = tmp_path / "reference.wav"
+    sf.write(ref, prefix, sr, subtype="FLOAT")
+    for name, tail in (("burst", burst), ("silence", np.zeros_like(burst))):
+        extended = tmp_path / f"{name}.wav"
+        sf.write(extended, np.concatenate([prefix, tail]), sr, subtype="FLOAT")
+        result = audio.signal_difference(_id(ref, "A", "before"), _id(extended, "B", "after")).result
+        assert result["audible_change"] is (name == "burst")
+        if name == "burst":
+            region = next(r for r in result["regions"] if r.get("only_in") == "B")
+            assert region["start"] == 1.0
+            assert region["end"] == pytest.approx(1.0 + len(tail) / sr)
+            diagnosis = next(d for d in result["diagnoses"] if d["change_kind"] == "duration-tail")
+            assert (diagnosis["start"], diagnosis["end"]) == (region["start"], region["end"])
+
+
+def test_acoustic_profile_silence_antiphase_and_truncation(tmp_path: Path) -> None:
+    """Digital silence returns available=False; >60 s reports analyzed_span_s; anti-phase stays active."""
+    sr = 16000
+    p_sil = tmp_path / "sil.wav"
+    sf.write(str(p_sil), np.zeros((4 * sr, 2)), sr, subtype="PCM_16")
+    prof_sil = audio.acoustic_profile(_id(p_sil)).result
+    assert prof_sil["available"] is False and prof_sil["has_signal"] is False
+    assert prof_sil["analyzed_span_s"] == [0.0, 4.0]
+
+    t75 = np.arange(75 * sr) / sr
+    p_long = tmp_path / "long75.wav"
+    sf.write(str(p_long), 0.2 * np.sin(2.0 * np.pi * 440.0 * t75), sr, subtype="PCM_16")
+    prof_long = audio.acoustic_profile(_id(p_long)).result
+    assert prof_long["available"] is True and prof_long["truncated"] is True
+    assert prof_long["analyzed_first_s"] == 60.0
+    assert prof_long["analyzed_span_s"] == [0.0, 60.0]
+    assert prof_long["input_duration_s"] == 75.0
+
+    t2 = np.arange(2 * sr) / sr
+    s = 0.25 * np.sin(2.0 * np.pi * 440.0 * t2)
+    p_anti = tmp_path / "anti.wav"
+    sf.write(str(p_anti), np.column_stack([s, -s]), sr, subtype="PCM_16")
+    prof_anti = audio.acoustic_profile(_id(p_anti)).result
+    assert prof_anti["available"] is True and prof_anti["has_signal"] is True
+
+
+def test_signal_difference_long_span_spectral_deviation_same_rms_and_linear_scaling(tmp_path: Path) -> None:
+    """Same-RMS spectral substitution outside start/mid/end strata never reports uniform 0-32 s dynamics."""
+    sr = 16000
+    t = np.arange(32 * sr) / sr
+    x = 0.2 * np.sin(2.0 * np.pi * 443.0 * t)
+    y = 0.4 * np.sin(2.0 * np.pi * 443.0 * t)
+    mask_mid = (t >= 6.0) & (t < 10.0)
+    y[mask_mid] = 0.4 * np.sin(2.0 * np.pi * 887.0 * t[mask_mid])
+
+    pa, pb = tmp_path / "spec32_a.wav", tmp_path / "spec32_b.wav"
+    sf.write(str(pa), x, sr, subtype="FLOAT")
+    sf.write(str(pb), y, sr, subtype="FLOAT")
+    res = audio.signal_difference(_id(pa, "A", "before"), _id(pb, "B", "after")).result
+    diags = res["diagnoses"]
+    assert res["audible_change"] is True and diags
+    assert not any("(0.00-32.00 s)" in d["summary"] and "Uniform" in d["summary"] for d in diags), diags
+    assert any(d["start"] >= 5.5 and d["end"] <= 10.5 and d["change_kind"] != "dynamics" for d in diags), (
+        diags
+    )
+
+    # Brief 0.5 s deviation (unsplit -> _diagnose_long_span) also refuses high-confidence uniform claim
+    y_brief = 0.4 * np.sin(2.0 * np.pi * 443.0 * t)
+    mask_b = (t >= 7.0) & (t < 7.5)
+    y_brief[mask_b] = 0.4 * np.sin(2.0 * np.pi * 887.0 * t[mask_b])
+    pb2 = tmp_path / "spec32_brief_b.wav"
+    sf.write(str(pb2), y_brief, sr, subtype="FLOAT")
+    res_b = audio.signal_difference(_id(pa, "A", "before"), _id(pb2, "B", "after")).result
+    assert res_b["diagnoses"]
+    assert not any("Uniform" in d["summary"] and d["confidence"] == "high" for d in res_b["diagnoses"])
+
+    # Pure uniform +6 dB positive control remains high-confidence uniform dynamics
+    pu = tmp_path / "spec32_uni_b.wav"
+    sf.write(str(pu), 2.0 * x, sr, subtype="FLOAT")
+    res_u = audio.signal_difference(_id(pa, "A", "before"), _id(pu, "B", "after")).result
+    assert len(res_u["diagnoses"]) == 1
+    assert res_u["diagnoses"][0]["change_kind"] == "dynamics"
+    assert res_u["diagnoses"][0]["confidence"] == "high"
+    assert "Uniform" in res_u["diagnoses"][0]["summary"]
+
+    # _segment_level_changes scales O(N log N), not O(N^2), on long uniform block sequences
+    blocks = [(i * 8000, (i + 1) * 8000, 6.02, True, 1.0) for i in range(4000)]
+    segs = audio._segment_level_changes(blocks, 4000 * 8000)
+    assert segs == [(0, 4000 * 8000)]
+
+
+def test_signal_difference_delayed_pure_side_and_asymmetric_channel_layout(tmp_path: Path) -> None:
+    """Delayed pure anti-phase stereo aligns cleanly; 2ch vs 3ch copied layout is not +3.5 dB uniform gain."""
+    sr = 24000
+    t = np.arange(4 * sr) / sr
+    pure = 0.3 * np.sin(2.0 * np.pi * 679.23 * t) * np.hanning(t.size)
+    delay = sr // 4
+    delayed = np.concatenate([np.zeros(delay), pure])
+
+    def run(name: str, a_arr: np.ndarray, b_arr: np.ndarray) -> dict[str, object]:
+        pa, pb = tmp_path / f"{name}_a.wav", tmp_path / f"{name}_b.wav"
+        sf.write(str(pa), a_arr, sr, subtype="FLOAT")
+        sf.write(str(pb), b_arr, sr, subtype="FLOAT")
+        return audio.signal_difference(_id(pa, "A", "before"), _id(pb, "B", "after")).result
+
+    # 1. Pure anti-phase stereo delayed by 250 ms -> lag=0.25, silent B head, no bogus timbre/tail
+    r_side_lag = run("pure_side_lag", np.column_stack([pure, -pure]), np.column_stack([delayed, -delayed]))
+    assert r_side_lag["lag_s"] == pytest.approx(0.25, abs=0.005)
+    assert r_side_lag["lag_confidence"] == "high"
+    assert r_side_lag["audible_change"] is False
+    assert r_side_lag["regions"] == [] and r_side_lag["diagnoses"] == []
+    assert any(
+        u["input"] == "B" and u["position"] == "head" and u["audible"] is False
+        for u in r_side_lag["unmatched_ends"]
+    )
+
+    # 2. Pure anti-phase stereo delayed by 250 ms with audible intro in B head -> reports only B head
+    intro_ch = delayed.copy()
+    intro_ch[:delay] = 0.5 * np.sin(2.0 * np.pi * 1100.0 * np.arange(delay) / sr) * np.hanning(delay)
+    r_side_intro = run(
+        "pure_side_intro", np.column_stack([pure, -pure]), np.column_stack([intro_ch, -intro_ch])
+    )
+    assert r_side_intro["lag_s"] == pytest.approx(0.25, abs=0.005)
+    assert r_side_intro["audible_change"] is True
+    assert all(d["change_kind"] == "duration-head" for d in r_side_intro["diagnoses"])
+
+    # 3. 2ch vs 3ch identical copied channels -> channel-layout, never +3.5 dB uniform dynamics
+    ch2 = np.column_stack([pure, pure])
+    ch3 = np.column_stack([pure, pure, pure])
+    r_2v3 = run("layout_2v3", ch2, ch3)
+    r_3v2 = run("layout_3v2", ch3, ch2)
+    assert r_2v3["audible_change"] is True and len(r_2v3["diagnoses"]) == 1
+    d_2v3 = r_2v3["diagnoses"][0]
+    assert d_2v3["change_kind"] == "channel-layout" and d_2v3["aspect"] == "space"
+    assert d_2v3["metrics"]["shared_rms_db"] == pytest.approx(0.0, abs=0.05)
+    assert "Uniform" not in d_2v3["summary"] and "+3.5" not in d_2v3["summary"]
+    assert r_3v2["diagnoses"][0]["change_kind"] == "channel-layout"
+    assert r_3v2["diagnoses"][0]["aspect"] == "space"
+
+    # 4. Silent extra channel stays quiet; +6 dB shared gain reports +6.0 dB (not +9.5 dB)
+    r_2v3_sil = run("layout_2v3_sil", ch2, np.column_stack([pure, pure, np.zeros_like(pure)]))
+    assert r_2v3_sil["audible_change"] is False and r_2v3_sil["diagnoses"] == []
+
+    r_2v3_gain = run("layout_2v3_gain", ch2, 2.0 * ch3)
+    assert r_2v3_gain["audible_change"] is True and len(r_2v3_gain["diagnoses"]) == 1
+    d_g = r_2v3_gain["diagnoses"][0]
+    assert d_g["change_kind"] == "dynamics"
+    assert d_g["metrics"]["rms_db"] == pytest.approx(6.02, abs=0.15)
+    assert d_g["metrics"]["channels_a"] == 2 and d_g["metrics"]["channels_b"] == 3

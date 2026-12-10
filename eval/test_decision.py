@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+import shlex
 import shutil
 import sys
 from pathlib import Path
@@ -324,8 +325,7 @@ def test_calibration_gate_margin_boundary():
 
 # --- whole pipeline, fake provider, no model call ----------------------------------------------
 
-CALLER = """#!{python}
-import json, sys
+CALLER = """import json, sys
 from pathlib import Path
 argv = sys.argv[1:]
 body = sys.stdin.read() if "--body" in argv else ""
@@ -338,7 +338,7 @@ prompt = argv[1]
 options = prompt.split("exactly one of: ")[1].rstrip(".").split(", ")
 if "Evidence about the current render" not in prompt:
     reply = {{"decision": options[0], "rationale": "guess from source"}}
-elif '"claims": [{{' in prompt or "fake summary" in prompt:
+elif "fake summary" in prompt:
     reply = {{"decision": "raise:melody" if '"padDrive": 6.0' in prompt else "no-change", "rationale": "heard"}}
 else:
     reply = {{"decision": "lower:pad", "rationale": "not an allowed option"}}
@@ -347,6 +347,19 @@ print(json.dumps({{
     "usage": {{"total_input_tokens": 50, "total_output_tokens": 10, "total_thought_tokens": 5}},
 }}))
 """
+
+
+def _write_py_script(path: Path, body: str) -> str:
+    py_path = path.with_suffix(".py")
+    py_path.write_text(body, encoding="utf-8")
+    path.write_text(
+        f'#!/bin/sh\nexec {shlex.quote(sys.executable)} {shlex.quote(str(py_path))} "$@"\n',
+        encoding="utf-8",
+    )
+    path.chmod(0o755)
+    return str(path)
+
+
 CLI = shutil.which(
     "agent-listening", path=os.pathsep.join([str(Path(sys.executable).parent), os.environ["PATH"]])
 )
@@ -357,6 +370,7 @@ FAKE = str(Path(__file__).parent.parent / "tests" / "fake_gemini_api.py")
 def one_scenario(monkeypatch):
     scenarios = {"masked-melody": ds.SCENARIOS["masked-melody"]}
     monkeypatch.setattr(ds, "SCENARIOS", scenarios)
+    monkeypatch.setattr(reg, "TOOLS", {**reg.TOOLS, "agent_listening": reg._version(CLI)})
     monkeypatch.setattr(reg, "load", lambda: reg.current(scenarios))
     return scenarios
 
@@ -365,11 +379,7 @@ def one_scenario(monkeypatch):
 def caller(tmp_path):
     def make(version="0.4.5"):
         path = tmp_path / f"caller-{version}"
-        path.write_text(
-            CALLER.format(python=sys.executable, log=str(tmp_path / "caller.jsonl"), version=version)
-        )
-        path.chmod(0o755)
-        return str(path)
+        return _write_py_script(path, CALLER.format(log=str(tmp_path / "caller.jsonl"), version=version))
 
     return make
 
@@ -432,7 +442,7 @@ def test_run_records_what_it_ran_on(tmp_path, one_scenario, caller):
     decide.run(tmp_path / "run", CLI, FAKE, caller(), conditions=("source",))
     manifest = json.loads((tmp_path / "run" / "manifest.json").read_text())
     assert manifest["configuration_sha256"] == reg.config_hash(reg.current(one_scenario))
-    assert manifest["tool_version"] == "2.1.0" and manifest["provider_cli_version"] == "0.4.5"
+    assert manifest["tool_version"] == reg._version(CLI) and manifest["provider_cli_version"] == "0.4.5"
     assert manifest["model"] == {"caller": "gemini-4-hydrogen", "listening": "gemini-4-hydrogen"}
     assert manifest["conditions"] == ["source"]
     for kind in ("defect", "control"):
@@ -477,19 +487,16 @@ def test_version_mismatch_stops_before_any_provider_call(tmp_path, one_scenario,
     monkeypatch.setenv("FAKE_GEMINI_VERSION", "0.3.9")
     refused(tmp_path, monkeypatch, "provider_cli 0.3.9", cli=CLI, gemini_api=FAKE, caller_api=caller())
     monkeypatch.delenv("FAKE_GEMINI_VERSION")
-    old_cli = tmp_path / "old-cli"
-    old_cli.write_text(f"#!{sys.executable}\nprint('agent-listening 0.2.0')\n")
-    old_cli.chmod(0o755)
-    refused(
-        tmp_path, monkeypatch, "agent-listening 0.2.0", cli=str(old_cli), gemini_api=FAKE, caller_api=caller()
-    )
+    old_cli = _write_py_script(tmp_path / "old-cli", "print('agent-listening 0.2.0')\n")
+    refused(tmp_path, monkeypatch, "agent-listening 0.2.0", cli=old_cli, gemini_api=FAKE, caller_api=caller())
 
 
 def test_version_is_read_when_the_tool_prints_a_build_line_after_it(tmp_path):
-    tool = tmp_path / "gemini-api"
-    tool.write_text(f"#!{sys.executable}\nprint('gemini-api 0.4.6')\nprint('Built: 2026-11-10T18:46:39Z')\n")
-    tool.chmod(0o755)
-    assert reg._version(str(tool)) == "0.4.6"
+    tool = _write_py_script(
+        tmp_path / "gemini-api",
+        "print('gemini-api 0.4.6')\nprint('Built: 2026-11-10T18:46:39Z')\n",
+    )
+    assert reg._version(tool) == "0.4.6"
 
 
 def test_material_mismatch_stops_before_any_provider_call(tmp_path, one_scenario, caller, monkeypatch):
@@ -520,15 +527,14 @@ def test_listening_call_budget_is_enforced_per_decision(tmp_path, one_scenario, 
 
 
 def test_caller_usage_survives_a_reply_that_is_not_a_decision(tmp_path):
-    caller = tmp_path / "caller"
-    caller.write_text(
-        f"#!{sys.executable}\nimport json\n"
+    caller = _write_py_script(
+        tmp_path / "caller",
+        "import json\n"
         'print(json.dumps({"steps": [{"type": "model_output", "content": '
         '[{"type": "text", "text": "not json"}]}],'
-        ' "usage": {"total_input_tokens": 50, "total_output_tokens": 10}}))\n'
+        ' "usage": {"total_input_tokens": 50, "total_output_tokens": 10}}))\n',
     )
-    caller.chmod(0o755)
-    reply, usage = decide.ask_caller(str(caller), "prompt", {})
+    reply, usage = decide.ask_caller(caller, "prompt", {})
     assert reply is None and usage == {"total_input_tokens": 50, "total_output_tokens": 10}
 
 
@@ -554,3 +560,14 @@ def test_a_run_never_overwrites_recorded_decisions(tmp_path):
     with pytest.raises(FileExistsError):
         decide.run(tmp_path, "cli", "api", "caller")
     assert (tmp_path / "decisions.jsonl").read_text() == "kept\n"
+
+
+def test_frozen_registration_rejects_unmatched_cli_version(tmp_path, caller):
+    """Production registration freeze check stays enforced against the real decision_registration.json."""
+    registered = reg.load()
+    other_cli = _write_py_script(tmp_path / "other-cli", "print('agent-listening 9.9.9')\n")
+    with pytest.raises(
+        reg.Mismatch,
+        match=f"agent-listening 9\\.9\\.9 != registered {registered['tools']['agent_listening']}",
+    ):
+        reg.preflight(tmp_path / "run", other_cli, FAKE, caller(), registered["repeats"])

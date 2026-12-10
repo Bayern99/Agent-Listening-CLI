@@ -17,6 +17,7 @@ Run with the isolated tier05-venv:
 
 from __future__ import annotations
 
+import argparse
 import csv
 import hashlib
 import json
@@ -28,14 +29,14 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
-import numpy as np
 import pyarrow.parquet as pq
 import soundfile as sf
 from huggingface_hub import hf_hub_download
-from sklearn.model_selection import GroupKFold
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import cache_provenance
 import contamination_matrix
+import cv_splits
 import scorer
 
 EVAL_DIR = Path(
@@ -209,9 +210,11 @@ def build_musiclistenbench() -> list[dict[str, Any]]:
         kind = m["_kind"]
         task = m["task"]
         src_obj = m.get("source")
-        group_base = str(src_obj["src"]) if isinstance(src_obj, dict) and src_obj.get("src") else item_id
-        # Always bind flip + stay of same item into same recording group
-        rec_group = f"mlb:{split}:{task}:{group_base}"
+        if isinstance(src_obj, dict) and src_obj.get("src"):
+            # Bind all clips derived from the same source recording regardless of task.
+            rec_group = f"mlb:{split}:src:{src_obj['src']}"
+        else:
+            rec_group = f"mlb:{split}:item:{task}:{item_id}"
         factor = str(m.get("factor") or m.get("factor_changed") or "")
         samples.append(
             {
@@ -663,52 +666,33 @@ def build_musp_audio_only() -> list[dict[str, Any]]:
     return samples
 
 
-def assign_group_k_fold(samples: list[dict[str, Any]], n_splits: int = 5) -> dict[str, Any]:
-    """Assign GroupKFold(n_splits) strictly within each cv-eligible dataset by recording_group_id."""
-    by_ds: dict[str, list[int]] = defaultdict(list)
-    for idx, s in enumerate(samples):
-        if s["split_policy"] == "cv":
-            by_ds[s["dataset"]].append(idx)
-        else:
-            s["cv_fold"] = None
+def attach_audio_and_segment_identities(
+    samples: list[dict[str, Any]],
+    audio_root: Path,
+    *,
+    include_24k: bool = True,
+) -> None:
+    """Compute and bind file, PCM, and constituent segment identities directly from audio files."""
+    for s in samples:
+        wav = audio_root / s["audio_relpath"]
+        is_mlb = s.get("dataset") == "MusicListenBench"
+        ident = cache_provenance.compute_audio_identity(
+            wav,
+            is_mlb=is_mlb,
+            include_24k=include_24k,
+        )
+        prev_sha = s.get("sha256")
+        if prev_sha and prev_sha != ident["sha256"]:
+            raise ValueError(
+                f"Audio SHA-256 mismatch on disk for {s['sample_id']}: "
+                f"disk={ident['sha256']} != source_manifest={prev_sha}"
+            )
+        s.update(ident)
 
-    audit: dict[str, Any] = {}
-    for ds, idxs in sorted(by_ds.items()):
-        groups = [samples[i]["recording_group_id"] for i in idxs]
-        unique_g = sorted(set(groups))
-        k = min(n_splits, len(unique_g))
-        if k < 2:
-            for i in idxs:
-                samples[i]["cv_fold"] = 0
-            audit[ds] = {
-                "n_samples": len(idxs),
-                "n_groups": len(unique_g),
-                "n_folds": 1,
-                "zero_leakage": True,
-            }
-            continue
-        gkf = GroupKFold(n_splits=k)
-        dummy_x = np.zeros((len(idxs), 1))
-        fold_groups: dict[int, set[str]] = defaultdict(set)
-        for fold, (_, val_pos) in enumerate(gkf.split(dummy_x, groups=groups)):
-            for pos in val_pos:
-                i = idxs[pos]
-                samples[i]["cv_fold"] = int(fold)
-                fold_groups[fold].add(samples[i]["recording_group_id"])
-        # Verify strictly zero recording overlap across folds
-        leakage = False
-        for f1 in fold_groups:
-            for f2 in fold_groups:
-                if f1 < f2 and (fold_groups[f1] & fold_groups[f2]):
-                    leakage = True
-        assert not leakage, f"GroupKFold recording leakage detected in {ds}!"
-        audit[ds] = {
-            "n_samples": len(idxs),
-            "n_groups": len(unique_g),
-            "n_folds": k,
-            "zero_leakage": not leakage,
-        }
-    return audit
+
+def assign_group_k_fold(samples: list[dict[str, Any]], n_splits: int = 5) -> dict[str, Any]:
+    """Assign GroupKFold(n_splits) over recording/pair/full-audio/segment connected components."""
+    return cv_splits.assign_connected_component_folds(samples, n_splits=n_splits)
 
 
 def render_benchmark_md(manifest: dict[str, Any]) -> str:
@@ -716,27 +700,37 @@ def render_benchmark_md(manifest: dict[str, Any]) -> str:
         "# Benchmark v0.1 — Leak-Proof Multi-Dataset Music Perception Suite",
         "",
         f"- Manifest SHA-256: `{manifest['manifest_sha256']}`",
+        f"- Split Method: `{manifest.get('split_method', '')}`",
         f"- Total Samples: **{manifest['total_samples']}**",
         f"- Unique Audio Files: **{manifest['unique_audio_files']}**",
-        f"- GroupKFold Zero-Leakage Verified: **{manifest['group_kfold_verified']}**",
+        (
+            "- GroupKFold Zero-Leakage Verified (Full/Segment/Pair/Recording): "
+            f"**{manifest['group_kfold_verified']}**"
+        ),
         "",
         "## Dataset Breakdown",
         "",
-        "| Dataset | Samples | Unique Recordings | Split Policy | License | Commercial OK | Contaminated |",
-        "|---|---:|---:|---|---|---|---|",
+        (
+            "| Dataset | Samples | Recording Groups | Connected Components | "
+            "Split Policy | License | Commercial OK | Contaminated |"
+        ),
+        "|---|---:|---:|---:|---|---|---|---|",
     ]
     for ds, info in manifest["by_dataset"].items():
         comm = "YES" if info["commercial_ok"] else "NO (NC/Research)"
         contam = ", ".join(info["contaminated_models"]) if info["contaminated_models"] else "None"
+        rec_g = info.get("n_recording_groups", info["n_groups"])
         lines.append(
-            f"| `{ds}` | {info['n_samples']} | {info['n_groups']} | {info['split_policies']} | "
+            f"| `{ds}` | {info['n_samples']} | {rec_g} | {info['n_groups']} | {info['split_policies']} | "
             f"{info['license']} | {comm} | {contam} |"
         )
     lines += [
         "",
         "## Anti-Leakage & Contamination Safeguards",
-        "1. **Recording-Grouped `GroupKFold`**: Every CV dataset groups samples by `recording_group_id` "
-        "(binding FLIP+STAY pairs and shared source clips to the exact same fold).",
+        "1. **Constituent-Segment Connected-Component `GroupKFold`**: Every CV dataset groups samples by "
+        "connected components of `recording_group_id`, paired `(subset, task, item_id)`, full-WAV `sha256` / "
+        "`pcm_sha256`, and non-silent constituent A/B segment PCM hashes (native Track A + 24kHz Track B, "
+        "including A-matches-B and cross-task links, excluding silent segments below RMS/peak threshold).",
         "2. **Holdout Firewall**: `MUSE` holdout (18 clips) and `Bach10` holdout (`03, 05, 08`) are "
         "tagged `holdout_locked` (`cv_fold: null`) and excluded from all probe training / calibration.",
         "3. **`Dettato x URMP` Isolation**: `URMP` is tagged `split_policy: contaminated_diagnostic` and "
@@ -748,19 +742,58 @@ def render_benchmark_md(manifest: dict[str, Any]) -> str:
 
 
 def main() -> None:
-    BENCH_DIR.mkdir(parents=True, exist_ok=True)
-    contamination_matrix.write_artifacts(REPO_BENCH_DIR)
-    contamination_matrix.write_artifacts(BENCH_DIR)
+    parser = argparse.ArgumentParser()
+    parser.add_argument(
+        "--from-manifest",
+        default="",
+        help="Re-split samples from an existing local manifest without modifying the original",
+    )
+    parser.add_argument(
+        "--audio-root",
+        default="",
+        help="Root directory containing audio_relpath files (default: $BENCH_DIR)",
+    )
+    parser.add_argument(
+        "--out-dir",
+        default="",
+        help="Write manifest.json and BENCHMARK_V01.md into a new output directory",
+    )
+    parser.add_argument(
+        "--write-repo",
+        action="store_true",
+        help="Also overwrite eval/bench_v01/manifest_v01.json and BENCHMARK_V01.md (disabled by default)",
+    )
+    args = parser.parse_args()
 
-    samples: list[dict[str, Any]] = []
-    samples.extend(build_musiclistenbench())
-    samples.extend(build_muse())
-    samples.extend(build_pitchbench())
-    samples.extend(build_urmp())
-    samples.extend(build_musicnet())
-    samples.extend(build_bach10())
-    samples.extend(build_musp_audio_only())
+    out_dir = Path(args.out_dir) if args.out_dir else BENCH_DIR
+    out_dir.mkdir(parents=True, exist_ok=True)
+    audio_root = Path(args.audio_root) if args.audio_root else BENCH_DIR
+    contamination_matrix.write_artifacts(out_dir)
+    if args.write_repo:
+        contamination_matrix.write_artifacts(REPO_BENCH_DIR)
 
+    src_manifest_sha: str | None = None
+    if args.from_manifest:
+        src_manifest = json.loads(Path(args.from_manifest).read_text(encoding="utf-8"))
+        src_manifest_sha = src_manifest.get("manifest_sha256")
+        samples = [dict(s) for s in src_manifest["samples"]]
+        # Normalize MLB recording_group_id when source recording is embedded, preserving sha256 & relpaths.
+        for s in samples:
+            if s.get("dataset") == "MusicListenBench":
+                parts = str(s.get("recording_group_id") or "").split(":", 3)
+                if len(parts) == 4 and parts[0] == "mlb" and parts[3] != s.get("item_id"):
+                    s["recording_group_id"] = f"mlb:{parts[1]}:src:{parts[3]}"
+    else:
+        samples = []
+        samples.extend(build_musiclistenbench())
+        samples.extend(build_muse())
+        samples.extend(build_pitchbench())
+        samples.extend(build_urmp())
+        samples.extend(build_musicnet())
+        samples.extend(build_bach10())
+        samples.extend(build_musp_audio_only())
+
+    attach_audio_and_segment_identities(samples, audio_root, include_24k=True)
     fold_audit = assign_group_k_fold(samples, n_splits=5)
 
     by_dataset: dict[str, Any] = {}
@@ -769,7 +802,8 @@ def main() -> None:
         contam = sorted({m for r in ds_rows for m in r["contaminated_models"]})
         by_dataset[ds] = {
             "n_samples": len(ds_rows),
-            "n_groups": len({r["recording_group_id"] for r in ds_rows}),
+            "n_recording_groups": len({r["recording_group_id"] for r in ds_rows}),
+            "n_groups": len({r.get("cv_group_id") or r["recording_group_id"] for r in ds_rows}),
             "split_policies": ", ".join(sorted({r["split_policy"] for r in ds_rows})),
             "license": ds_rows[0]["license"],
             "commercial_ok": bool(ds_rows[0]["commercial_ok"]),
@@ -777,10 +811,14 @@ def main() -> None:
             "cv_audit": fold_audit.get(ds),
         }
 
-    canonical_samples = json.dumps(samples, sort_keys=True, ensure_ascii=False).encode("utf-8")
-    manifest_sha = hashlib.sha256(canonical_samples).hexdigest()
+    manifest_sha = cv_splits.manifest_digest(samples)
     manifest = {
         "schema": "agent-listening/benchmark-manifest/v0.1",
+        "split_method": (
+            "connected_components(recording_group_id, paired_item_id, sha256, pcm_sha256, "
+            "constituent_segments_native_and_24k_nonsilent)"
+        ),
+        "source_manifest_sha256": src_manifest_sha,
         "manifest_sha256": manifest_sha,
         "total_samples": len(samples),
         "unique_audio_files": len({s["sha256"] for s in samples}),
@@ -789,15 +827,18 @@ def main() -> None:
         "samples": samples,
     }
     text = json.dumps(manifest, indent=2, ensure_ascii=False) + "\n"
-    (BENCH_DIR / "manifest.json").write_text(text, encoding="utf-8")
-    (REPO_BENCH_DIR / "manifest_v01.json").write_text(text, encoding="utf-8")
+    (out_dir / "manifest.json").write_text(text, encoding="utf-8")
     md = render_benchmark_md(manifest)
-    (BENCH_DIR / "BENCHMARK_V01.md").write_text(md, encoding="utf-8")
-    (REPO_BENCH_DIR / "BENCHMARK_V01.md").write_text(md, encoding="utf-8")
+    (out_dir / "BENCHMARK_V01.md").write_text(md, encoding="utf-8")
+    if args.write_repo:
+        (REPO_BENCH_DIR / "manifest_v01.json").write_text(text, encoding="utf-8")
+        (REPO_BENCH_DIR / "BENCHMARK_V01.md").write_text(md, encoding="utf-8")
     print("\n=== Benchmark v0.1 Built Successfully ===")
+    print(f"out_dir:         {out_dir}")
     print(f"manifest_sha256: {manifest_sha}")
     print(f"total_samples:   {len(samples)}")
     print(f"unique_audio:    {manifest['unique_audio_files']}")
+    print(f"zero_leakage:    {manifest['group_kfold_verified']}")
     print(f"cv_audit:        {json.dumps(fold_audit, indent=2)}")
 
 
