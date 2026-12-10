@@ -15,6 +15,7 @@ Measures both:
 
 from __future__ import annotations
 
+import argparse
 import json
 import math
 import os
@@ -31,6 +32,7 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "sidecar"))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+import oracle_identity  # noqa: E402
 import scorer  # noqa: E402
 import tier05_engine  # noqa: E402
 
@@ -182,29 +184,61 @@ def _polyphony_p90(notes: list[tuple[float, float, float]], duration_s: float) -
     return float(np.percentile(act, 90)) if len(act) else 0.0
 
 
-def _locate_edited_mix_wav(piece: str) -> Path | None:
-    bm_path = EVAL_DIR / "build-manifest.json"
-    if not bm_path.is_file():
-        return None
-    bm = json.loads(bm_path.read_text(encoding="utf-8"))
-    for k, v in bm.items():
-        if piece in k and '"edit": "articulation"' in k:
-            p = Path(v["path"])
-            if p.is_file():
-                return p
-    return None
+def _locate_edited_mix_wav(
+    piece: str,
+    instrument: str,
+    span: tuple[float, float],
+    *,
+    build_manifest_path: Path | None = None,
+) -> dict[str, Any]:
+    return oracle_identity.locate_edited_mix_wav(
+        piece,
+        instrument,
+        span,
+        build_manifest_path=build_manifest_path or (EVAL_DIR / "build-manifest.json"),
+    )
+
+
+def _verify_edited_mix_matches_stems(
+    edit_mix_wav: Path,
+    stem_paths: dict[str, Path],
+    edit_inst: str,
+    onsets_s: list[float],
+    span: tuple[float, float],
+    *,
+    mix_gain: float = 0.5,
+) -> tuple[np.ndarray, int, float]:
+    return oracle_identity.verify_edited_mix_matches_stems(
+        edit_mix_wav,
+        stem_paths,
+        edit_inst,
+        onsets_s,
+        span,
+        mix_gain=mix_gain,
+    )
 
 
 def main() -> None:
-    manifest = json.loads((BENCH_DIR / "manifest.json").read_text(encoding="utf-8"))
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--manifest", default="", help="Path to manifest.json")
+    parser.add_argument("--out-dir", default="", help="Directory to write oracle_ladder_results.json")
+    parser.add_argument("--write-repo", action="store_true", help="Also overwrite eval/bench_v01/ files")
+    args = parser.parse_args()
+
+    manifest_path = Path(args.manifest) if args.manifest else (BENCH_DIR / "manifest.json")
+    out_dir = Path(args.out_dir) if args.out_dir else BENCH_DIR
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     bach_samples = [s for s in manifest["samples"] if s["dataset"] == "Bach10"]
     engine = tier05_engine.Tier05Engine(device=os.environ.get("TIER05_DEVICE", "auto"))
-    pred_dir = BENCH_DIR / "pred_jams" / "oracle_ladder"
+    pred_dir = out_dir / "pred_jams" / "oracle_ladder"
     pred_dir.mkdir(parents=True, exist_ok=True)
 
     levels = ("L0_raw_mix_dsp", "L1_tier05_mix_events", "L2_stems_events", "L3_oracle_score_midi")
     amt_by_level: dict[str, list[dict[str, Any]]] = {lv: [] for lv in levels}
     qa_by_level: dict[str, list[dict[str, Any]]] = {lv: [] for lv in levels}
+    edit_identities: list[dict[str, Any]] = []
 
     for s in sorted(bach_samples, key=lambda x: x["sample_id"]):
         num = s["sample_id"].split("-")[1]
@@ -215,8 +249,40 @@ def main() -> None:
         ref_jam = jams.load(str(BENCH_DIR / s["jams_relpath"]), strict=False)
         edit_inst, e_s0, e_s1 = ARTICULATION_EDITS[num]
         focus = (max(0.0, e_s0 - 2.0), min(dur, e_s1 + 2.0))
-        edit_mix_wav = _locate_edited_mix_wav(piece) or mix_wav
-        print(f"==> Oracle Ladder on {s['sample_id']} ({piece}, {split_pol})...")
+        edit_info = _locate_edited_mix_wav(piece, edit_inst, (e_s0, e_s1))
+        edit_mix_wav = edit_info["path"]
+        assert edit_mix_wav.resolve() != mix_wav.resolve(), (
+            f"Edited mix must differ from unedited mix for {piece}"
+        )
+        txt_path = EVAL_DIR / "sources" / "bach10" / piece / f"{piece}.txt"
+        voice_num = INSTS.index(edit_inst) + 1
+        onsets_c = sorted(
+            float(line.split()[0]) / 1000.0
+            for line in txt_path.read_text(encoding="utf-8").splitlines()
+            if len(line.split()) >= 4 and int(float(line.split()[3])) == voice_num
+        )
+        stem_paths = {inst: BENCH_DIR / s["stem_relpaths"][inst] for inst in INSTS}
+        y_mod, sr_c, max_recon_err = _verify_edited_mix_matches_stems(
+            edit_mix_wav, stem_paths, edit_inst, onsets_c, (e_s0, e_s1)
+        )
+        edit_identities.append(
+            {
+                "sample_id": s["sample_id"],
+                "piece": piece,
+                "split": split_pol,
+                "manifest_key": edit_info["manifest_key"],
+                "recipe": edit_info["recipe"],
+                "edit_mix_path": str(edit_mix_wav),
+                "edit_mix_sha256": edit_info["sha256"],
+                "unedited_mix_sha256": s["sha256"],
+                "stem_mix_reconstruction_max_abs_err": max_recon_err,
+                "layers_verified_same_edit": True,
+            }
+        )
+        print(
+            f"==> Oracle Ladder on {s['sample_id']} ({piece}, {split_pol}, "
+            f"edit={edit_info['manifest_key']}, recon_err={max_recon_err:.2e})..."
+        )
 
         # ---- Level 0: Raw Mix Pure DSP ----
         l0_notes = _level0_dsp_notes(mix_wav)
@@ -287,31 +353,8 @@ def main() -> None:
         hz_vec = np.array([stem_med_hz[i] for i in INSTS], dtype=np.float64)
         l2_hi_probs = [round(float(p), 4) for p in tier05_engine._softmax((hz_vec - np.mean(hz_vec)) / 80.0)]
         l2_lo_probs = [round(float(p), 4) for p in tier05_engine._softmax(-(hz_vec - np.mean(hz_vec)) / 80.0)]
-        # On the edited stem in focus span, synthesize exact articulation edit on the culprit stem alone
-        # (shortening notes in [e_s0, e_s1] to 40% duration as done in eval/build.py) and re-transcribe!
+        # On the edited stem in focus span, use the exact verified edited culprit stem y_mod!
         edit_stem_notes = dict(stem_notes_by_inst)
-        st_wav_culp = BENCH_DIR / s["stem_relpaths"][edit_inst]
-        y_c, sr_c = sf.read(str(st_wav_culp), dtype="float32")
-        if y_c.ndim > 1:
-            y_c = np.mean(y_c, axis=1, dtype=np.float32)
-        # Apply note-gated 40% shortening on culprit stem using aligned note onsets
-        txt_path = EVAL_DIR / "sources" / "bach10" / piece / f"{piece}.txt"
-        voice_num = INSTS.index(edit_inst) + 1
-        onsets_c = sorted(
-            float(line.split()[0]) / 1000.0
-            for line in txt_path.read_text(encoding="utf-8").splitlines()
-            if len(line.split()) >= 4 and int(float(line.split()[3])) == voice_num
-        )
-        y_mod = y_c.copy()
-        for idx_o, on_t in enumerate(onsets_c):
-            if not (e_s0 <= on_t <= e_s1):
-                continue
-            nxt = onsets_c[idx_o + 1] if idx_o + 1 < len(onsets_c) else min(dur, on_t + 1.0)
-            keep = max(0.08, 0.4 * (nxt - on_t))
-            mute_s = int(min(len(y_mod), (on_t + keep) * sr_c))
-            mute_e = int(min(len(y_mod), nxt * sr_c))
-            if mute_e > mute_s:
-                y_mod[mute_s:mute_e] = 0.0
         # Transcribe modified stem on focus span via Dettato
         f0_i = max(0, int(focus[0] * sr_c))
         f1_i = min(len(y_mod), int(focus[1] * sr_c))
@@ -340,10 +383,13 @@ def main() -> None:
         for inst in INSTS:
             evs = sorted(raw_by_v[inst])
             for idx_e, (on_t, hz) in enumerate(evs):
-                off_t = evs[idx_e + 1][0] - 0.01 if idx_e + 1 < len(evs) else min(dur, on_t + 1.0)
-                off_t = max(on_t + 0.05, min(dur, off_t))
-                if inst == edit_inst and e_s0 <= on_t <= e_s1:
-                    off_t = on_t + max(0.08, 0.4 * (off_t - on_t))
+                following = evs[idx_e + 1][0] if idx_e + 1 < len(evs) else min(dur, on_t + 1.0)
+                off_t = max(on_t + 0.05, min(dur, following - 0.01))
+                if inst == edit_inst and (e_s0 <= on_t < e_s1):
+                    keep = max(0.08, 0.4 * (following - on_t))
+                    gate_end = min(following, e_s1)
+                    if gate_end - (on_t + keep) > 0.02:
+                        off_t = min(off_t, on_t + keep)
                 oracle_by_inst[inst].append((on_t, off_t, hz))
         o_hz = np.array(
             [float(np.median([x[2] for x in oracle_by_inst[i]])) for i in INSTS], dtype=np.float64
@@ -391,6 +437,8 @@ def main() -> None:
 
     summary: dict[str, Any] = {
         "schema": "agent-listening/oracle-ladder/v0.1",
+        "manifest_sha256": manifest["manifest_sha256"],
+        "edit_identities": edit_identities,
         "levels": {},
         "error_attribution": {},
     }
@@ -438,9 +486,10 @@ def main() -> None:
     }
 
     text = json.dumps(summary, indent=2, ensure_ascii=False) + "\n"
-    (BENCH_DIR / "oracle_ladder_results.json").write_text(text, encoding="utf-8")
-    (REPO_BENCH_DIR / "oracle_ladder_results.json").write_text(text, encoding="utf-8")
-    print("Wrote eval/bench_v01/oracle_ladder_results.json")
+    (out_dir / "oracle_ladder_results.json").write_text(text, encoding="utf-8")
+    if args.write_repo:
+        (REPO_BENCH_DIR / "oracle_ladder_results.json").write_text(text, encoding="utf-8")
+    print(f"Wrote {out_dir / 'oracle_ladder_results.json'}")
 
 
 if __name__ == "__main__":

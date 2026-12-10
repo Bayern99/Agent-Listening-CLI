@@ -48,6 +48,7 @@ RELATIONS = (
     "unchanged",
 )
 BASES = ("audio", "context", "audio+context")
+HEARING_SOURCES = ("heard", "heard+seen", "seen-only", "text-only", "unknown")
 CONFIDENCES = ("low", "medium", "high")
 ORIGINS = ("model", "measurement", "human")
 STATUSES = ("unchecked", "consistent", "ungrounded", "contradicted")
@@ -592,6 +593,47 @@ def claims_from_model(
     return tuple(out), tuple(problems)
 
 
+@dataclass(frozen=True)
+class HearingProvenance:
+    claims: tuple[Claim, ...]
+    seen_only: int
+    unconfirmed: int
+
+
+def apply_hearing_provenance(
+    claims: Sequence[Claim],
+    payload: object,
+    *,
+    id_prefix: str = "c",
+) -> HearingProvenance:
+    """Map each model claim's `evidence_source` onto `basis`; withhold claims hearing does not confirm."""
+    raw_claims = payload.get("claims") if isinstance(payload, dict) else None
+    raw_list = raw_claims if isinstance(raw_claims, list) else []
+    kept: list[Claim] = []
+    seen_only = 0
+    unconfirmed = 0
+    for claim in claims:
+        if claim.origin != "model":
+            kept.append(claim)
+            continue
+        suffix = claim.id[len(id_prefix) :] if claim.id.startswith(id_prefix) else ""
+        index = int(suffix) if suffix.isdigit() else -1
+        item = raw_list[index] if 0 <= index < len(raw_list) else None
+        source = item.get("evidence_source") if isinstance(item, dict) else None
+        if source in ("heard", "heard+seen"):
+            basis = "audio+context" if claim.basis == "context" else claim.basis
+            kept.append(replace(claim, basis=basis))
+        elif source == "text-only":
+            kept.append(replace(claim, basis="context"))
+        elif source == "seen-only":
+            seen_only += 1
+        elif claim.basis == "context":
+            kept.append(claim)
+        else:
+            unconfirmed += 1
+    return HearingProvenance(tuple(kept), seen_only, unconfirmed)
+
+
 def _with_check(claim: Claim, check: Check) -> Claim:
     checks = (*claim.checks, check)
     return replace(claim, checks=checks, status=derive_status(claim.loci, checks))
@@ -638,18 +680,27 @@ def apply_difference_check(
     spectral_regions: Mapping[str, Sequence[tuple[float, float]]] | None = None,
     spectral_global: bool = False,
     tolerance_s: float = DIFFERENCE_TOLERANCE_S,
+    available: bool = True,
+    unavailable_reason: str | None = None,
 ) -> tuple[Claim, ...]:
     """Cross-check differs/unchanged claims against measured difference regions.
 
     Waveform regions are phase-sensitive: they support "differs" and contradict
     "unchanged" only when the waveform change is local; a global waveform
     residual cannot contradict perceptual sameness. Spectral regions
-    (phase-invariant) do both, including when global. With no spectral data
-    (older measurements) only the legacy waveform rules apply."""
+    (phase-invariant) do both, including when global. When the measurement is
+    unavailable, claims receive an "n/a" check and remain unchecked."""
 
     def check_for(claim: Claim) -> Check | None:
         if claim.relation not in ("differs", "unchanged"):
             return None
+        if not available:
+            detail = (
+                f"signal-difference unavailable: {unavailable_reason}"
+                if unavailable_reason
+                else "signal-difference unavailable"
+            )
+            return Check(DIFFERENCE_CHECK, "n/a", detail, measurement_id)
         spectral = spectral_regions is not None
         if claim.relation == "differs":
             if global_change and (not spectral or spectral_global):
@@ -757,30 +808,637 @@ def apply_difference_check(
     return _map_claims(claims, check_for)
 
 
+def _clip_tok(lbl: str) -> str:
+    return rf"(?<![A-Za-z0-9_]){lbl}(?![A-Za-z0-9_])"
+
+
+def _cmp_re(subj: str, ref: str) -> re.Pattern[str]:
+    s, r = _clip_tok(subj), _clip_tok(ref)
+    return re.compile(
+        rf"(?:[Cc]lip\s+)?{s}.{{0,48}}\bthan\s+(?:(?:in|for|on)\s+)?(?:[Cc]lip\s+)?{r}"
+        rf"|{s}\s*比\s*{r}"
+        rf"|(?:与|和|跟|相比于?|相较于?|比起)\s*(?:[Cc]lip\s*|片段\s*)?{r}"
+        rf"\s*(?:相比|相较|比)?[\uff0c,\s]{{0,6}}.{{0,16}}{s}"
+        rf"|\bfrom\s+(?:[Cc]lip\s+)?{r}\s+to\s+(?:[Cc]lip\s+)?{s}"
+        rf"|{r}\s*->\s*{s}|从\s*{r}\s*到\s*{s}"
+    )
+
+
+def _subj_re(lbl: str) -> re.Pattern[str]:
+    t = _clip_tok(lbl)
+    return re.compile(
+        rf"(?:(?:[Cc]lip|[Ii]n|[Ff]or|[Oo]n)\s+{t}"
+        rf"|{t}\s+(?:is|was|sounds?|gets?|becomes?|has|had|seems?)\b"
+        rf"|{t}\s*(?:更|变|很|比较|略|稍|的|中|里)|(?:在|片段)\s*{t})"
+    )
+
+
+def _compile_dims(
+    specs: Sequence[tuple[str, str, str]],
+) -> tuple[tuple[str, re.Pattern[str], re.Pattern[str]], ...]:
+    return tuple((d, re.compile(p, re.IGNORECASE), re.compile(n, re.IGNORECASE)) for d, p, n in specs)
+
+
+_NEG_PREFIX_RE = re.compile(
+    r"(?:\b(?:not|no\s+longer|never|without|no|neither|nor|hardly|avoid(?:s|ing|ed)?)"
+    r"\s+(?:(?:a|an|the|any)\s+)?"
+    r"|不再|不是|并非|并无|没更|没有更|并未|并不|毫不|没有任何|没有|无|未|不要|避免)\s*$",
+    re.IGNORECASE,
+)
+_CMP_A_VS_B_RE = _cmp_re("A", "B")
+_CMP_B_VS_A_RE = _cmp_re("B", "A")
+_SUBJ_A_RE = _subj_re("A")
+_SUBJ_B_RE = _subj_re("B")
+_CLAUSE_SPLIT_RE = re.compile(
+    r"[;。]|(?:\s*,\s*(?:while|whereas|but)\s+)|(?:\uff0c\s*(?:但|但是|不过|而|同时))",
+    re.IGNORECASE,
+)
+_DELTA_SIGN_RE = re.compile(r"([+-])\s*(\d+(?:\.\d+)?)\s*(db|hz|cents?|st|ms)\b", re.IGNORECASE)
+_DIRECTION_DIMS = _compile_dims(
+    (
+        (
+            "attack",
+            r"(?:\b(?:sharper|faster|harder|crisper)\s+(?:attack|onset|strike)\b|\bmore\s+percussive\b"
+            r"|起音更快|起音更硬|起音更干脆|起音更尖锐)",
+            r"(?:\b(?:softer|slower|gentler|smoother)\s+(?:attack|onset)\b|起音更慢|起音更柔和|起音更平缓)",
+        ),
+        (
+            "articulation_length",
+            r"(?:\bmore\s+(?:staccato|detached)\b|\b(?:shorter\s+notes?|shortened)\b|更断奏|更短促)",
+            r"(?:\bmore\s+(?:legato|connected)\b|\b(?:longer\s+notes?|lengthened)\b|更连奏|更连贯)",
+        ),
+        (
+            "loudness",
+            r"(?:\b(?:louder|raised|stronger|crescendo)\b|(?<!resonance\s)\bboost(?:ed)?\b"
+            r"|\bmore\s+prominent\b|\b(?:higher|increased)\s+(?:level|volume)\b"
+            r"|更响|更大声|变响|响了|增大|增益|提升|更突出)",
+            r"(?:\b(?:quieter|attenuated|reduced|lowered|weaker|buried|diminuendo)\b"
+            r"|\bsofter\b(?!\s+(?:attack|onset))|\b(?:lower|decreased)\s+(?:level|volume)\b"
+            r"|更轻|更小声|变轻|轻了|变弱|更弱|减小|衰减|降低)",
+        ),
+        (
+            "pitch",
+            r"(?:\bhigher(?:\s+pitch|-pitched)?\b(?!\s+(?:register|voice|part|band|end|range|freq|harmon|level|volume))"
+            r"|\b(?:sharper?\b(?!\s+(?:attack|onset))|shifted\s+up\b|upward\b|ascending\b)"
+            r"|音高更高|更高(?!音区|频段|声部)|偏高|升高)",
+            r"(?:\blower(?:\s+pitch|-pitched)?\b(?!\s+(?:register|voice|part|band|end|range|freq|harmon|level|volume))"
+            r"|\b(?:flatter?|shifted\s+down|downward|descending)\b"
+            r"|音高更低|更低(?!音区|频段|声部)|偏低)",
+        ),
+        (
+            "brightness",
+            r"(?:\b(?:brighter|harsher|crisper\b(?!\s+(?:attack|onset)))\b|\bmore\s+treble\b"
+            r"|更亮|更明亮|更尖锐|更清脆)",
+            r"(?:\b(?:duller|darker|warmer|muffled|low-?pass)\b|\b(?:less\s+bright|rolled\s+off)\b"
+            r"|更暗|偏暗|更闷|发闷|更浑浊)",
+        ),
+        (
+            "resonance",
+            r"(?:\bmore\s+resonant\b|\bresonance\s+boost\b|共振更强|共振增强)",
+            r"(?:\bless\s+resonant\b|\bresonance\s+cut\b|共振减弱|共振减少)",
+        ),
+        (
+            "tempo",
+            r"(?:\bfaster\b(?!\s+(?:attack|onset))|\b(?:quicker|sped\s+up|rushing|accelerated)\b|更快|加速)",
+            r"(?:\bslower\b(?!\s+(?:attack|onset))|\b(?:lagging|dragging|stretched|decelerated)\b|更慢|减速)",
+        ),
+        ("timing", r"(?:\b(?:earlier|ahead)\b|提前|更早)", r"(?:\b(?:later|delayed)\b|延迟|延后|更晚)"),
+        (
+            "stereo_width",
+            r"(?:\b(?:wider|more\s+spacious|more\s+stereo)\b|更宽|声场更宽)",
+            r"(?:\b(?:narrower|more\s+mono)\b|更窄|声场更窄)",
+        ),
+        (
+            "pan",
+            r"(?:\b(?:panned|shifted)\s+(?:to\s+the\s+|further\s+)?right\b|\bfurther\s+right\b|偏右|向右)",
+            r"(?:\b(?:panned|shifted)\s+(?:to\s+the\s+|further\s+)?left\b|\bfurther\s+left\b|偏左|向左)",
+        ),
+        (
+            "reverb",
+            r"(?:\b(?:wetter|more\s+(?:reverb|reverberant|wet))\b|更湿|混响更多)",
+            r"(?:\b(?:drier|less\s+(?:reverb|reverberant)|more\s+dry)\b|更干|混响更少)",
+        ),
+        (
+            "presence",
+            r"(?:\b(?:added|entered|inserted|appears?)\b|\bpresent\s+only\s+in\b|新增|加入|出现|多出)",
+            r"(?:\b(?:removed|dropped(?:\s+out)?|muted|deleted|absent|missing)\b|移除|消失|静音|删去|缺失)",
+        ),
+    )
+)
+_ABSOLUTE_DIMS = _compile_dims(
+    (
+        (
+            "attack",
+            r"(?:\b(?:hard|sharp|percussive)\s+(?:strike|attack|onset)\b|硬起音|强起音)",
+            r"(?:\b(?:gentle|gradual|soft|smooth)\s+(?:swell|attack|onset)\b"
+            r"|\bgradual\s+swell\b|柔和起音|渐强起音)",
+        ),
+        (
+            "loudness",
+            r"(?:\b(?:loud|prominent|foreground)\b|响亮|突出)",
+            r"(?:\b(?:quiet|subdued)\b|\bsoft\b(?!\s+(?:attack|onset|swell))|轻柔|安静|较轻)",
+        ),
+        (
+            "brightness",
+            r"(?:\b(?:bright|crisp|harsh)\b|明亮)",
+            r"(?:\b(?:dark|dull|muffled|warm)\b|暗淡|发闷)",
+        ),
+        ("articulation_length", r"(?:\b(?:staccato|detached)\b|断奏)", r"(?:\b(?:legato|connected)\b|连奏)"),
+        (
+            "pan",
+            r"(?:\bon\s+the\s+right\b|\bright\s+channel\b|右侧)",
+            r"(?:\bon\s+the\s+left\b|\bleft\s+channel\b|左侧)",
+        ),
+        ("reverb", r"(?:\b(?:wet|reverberant)\b|湿润)", r"(?:\bdry\b|干声)"),
+    )
+)
+_DIAG_SIGNED_SPECS: tuple[tuple[str, str, tuple[str, ...]], ...] = (
+    ("dynamics", "loudness", ("dl_mean", "rms_db")),
+    ("balance", "loudness", ("rms_db",)),
+    ("pitch", "pitch", ("pitch_cents",)),
+    ("attack", "attack", ("rise_diff_db",)),
+    ("articulation", "articulation_length", ("rms_db",)),
+)
+
+
+@dataclass(frozen=True)
+class _DimAssertion:
+    sign: int
+    negated: bool
+
+
+@dataclass(frozen=True)
+class _NumericDelta:
+    unit: str
+    value: float
+    negated: bool
+
+
+@dataclass(frozen=True)
+class _ClaimSemantics:
+    dims: Mapping[str, _DimAssertion]
+    ambiguous_dims: frozenset[str]
+    deltas: Mapping[str, _NumericDelta]
+    explicit_identity: bool
+
+
+def _direction_orientation_info(text: str) -> tuple[int, bool]:
+    """Return (sign, explicit_identity): +1 for B-vs-A, -1 for A-vs-B."""
+    if _CMP_A_VS_B_RE.search(text):
+        return -1, True
+    if _CMP_B_VS_A_RE.search(text):
+        return 1, True
+    has_a, has_b = bool(_SUBJ_A_RE.search(text)), bool(_SUBJ_B_RE.search(text))
+    if has_a != has_b:
+        return (-1 if has_a else 1), True
+    return 1, False
+
+
+def _merge_dim_assertions(items: set[_DimAssertion]) -> _DimAssertion | None:
+    if len(items) == 1:
+        return next(iter(items))
+    if len(items) == 2:
+        a, b = tuple(items)
+        if a.negated != b.negated and a.sign == -b.sign:
+            return b if a.negated else a
+    return None
+
+
+def _delta_unit_info(unit: str) -> tuple[str, float]:
+    if unit == "db":
+        return "loudness", 3.0
+    if unit == "cents":
+        return "pitch", 25.0
+    if unit == "st":
+        return "pitch", 1.0
+    if unit == "ms":
+        return "timing", 30.0
+    return "pitch", 20.0
+
+
+def _magnitudes_compatible(unit: str, v1: float, v2: float) -> bool:
+    _, abs_tol = _delta_unit_info(unit)
+    return abs(v1 - v2) <= max(abs_tol, 0.5 * max(abs(v1), abs(v2)))
+
+
+def _extract_claim_semantics(text: str, *, include_absolute: bool = False) -> _ClaimSemantics:
+    """Extract canonical per-dimension polarity and signed numeric deltas (B relative to A)."""
+    full_orient, any_explicit = _direction_orientation_info(text)
+    clauses = [c for c in _CLAUSE_SPLIT_RE.split(text) if c.strip()] or [text]
+    tables = (*_DIRECTION_DIMS, *_ABSOLUTE_DIMS) if include_absolute else _DIRECTION_DIMS
+    raw_dims: dict[str, set[_DimAssertion]] = {}
+    deltas: dict[str, _NumericDelta] = {}
+    ambiguous: set[str] = set()
+
+    for clause in clauses:
+        c_orient, c_explicit = _direction_orientation_info(clause)
+        orient = c_orient if c_explicit else full_orient
+        any_explicit = any_explicit or c_explicit
+        for dim, pos_re, neg_re in tables:
+            for pat, base_sign in ((pos_re, 1), (neg_re, -1)):
+                for m in pat.finditer(clause):
+                    negated = bool(_NEG_PREFIX_RE.search(clause[max(0, m.start() - 28) : m.start()]))
+                    raw_dims.setdefault(dim, set()).add(_DimAssertion(base_sign * orient, negated))
+        for dm in _DELTA_SIGN_RE.finditer(clause):
+            mag = float(dm.group(2))
+            if mag <= 0.0:
+                continue
+            low = dm.group(3).lower()
+            unit = "cents" if low.startswith("cent") else low
+            negated = bool(_NEG_PREFIX_RE.search(clause[max(0, dm.start() - 28) : dm.start()]))
+            val = (mag if dm.group(1) == "+" else -mag) * orient
+            prev = deltas.get(unit)
+            if prev is None:
+                deltas[unit] = _NumericDelta(unit, val, negated)
+            elif prev.value * val < 0 or prev.negated != negated:
+                ambiguous.add(_delta_unit_info(unit)[0])
+                deltas.pop(unit, None)
+
+    dims: dict[str, _DimAssertion] = {}
+    for dim, items in raw_dims.items():
+        merged = _merge_dim_assertions(items)
+        if merged is None:
+            ambiguous.add(dim)
+        else:
+            dims[dim] = merged
+    return _ClaimSemantics(dims, frozenset(ambiguous), deltas, any_explicit)
+
+
+def extract_text_dimensions(
+    text: str, *, include_absolute: bool = False
+) -> tuple[dict[str, tuple[int, bool]], frozenset[str]]:
+    """Return canonical (dimension -> (sign, negated), ambiguous_dims) for text."""
+    sem = _extract_claim_semantics(text, include_absolute=include_absolute)
+    return {dim: (a.sign, a.negated) for dim, a in sem.dims.items()}, sem.ambiguous_dims
+
+
+def _flip_semantics(sem: _ClaimSemantics) -> _ClaimSemantics:
+    if sem.explicit_identity:
+        return sem
+    return _ClaimSemantics(
+        {d: _DimAssertion(-a.sign, a.negated) for d, a in sem.dims.items()},
+        sem.ambiguous_dims,
+        {u: _NumericDelta(d.unit, -d.value, d.negated) for u, d in sem.deltas.items()},
+        False,
+    )
+
+
+def _pair_polarity_status(s1: int, n1: bool, s2: int, n2: bool) -> str:
+    if not n1 and not n2:
+        return "match" if s1 == s2 else "fail"
+    if n1 != n2 and s1 == s2:
+        return "fail"
+    return "na"
+
+
+def _compare_semantics(s1: _ClaimSemantics, s2: _ClaimSemantics) -> str:
+    """Compare two canonical semantics: pass, fail_opposite, fail_magnitude, fail_dimension, or na."""
+    shared_dims = set(s1.dims) & set(s2.dims)
+    shared_units = set(s1.deltas) & set(s2.deltas)
+    confirmed_dims: set[str] = set()
+    confirmed_units: set[str] = set()
+    has_unconfirmed = False
+    cross_linked = False
+
+    for dim in shared_dims:
+        a1, a2 = s1.dims[dim], s2.dims[dim]
+        st = _pair_polarity_status(a1.sign, a1.negated, a2.sign, a2.negated)
+        if st == "fail":
+            return "fail_opposite"
+        if st == "match":
+            confirmed_dims.add(dim)
+        else:
+            has_unconfirmed = True
+
+    for unit in shared_units:
+        d1, d2 = s1.deltas[unit], s2.deltas[unit]
+        st = _pair_polarity_status(
+            1 if d1.value > 0 else -1, d1.negated, 1 if d2.value > 0 else -1, d2.negated
+        )
+        if st == "fail":
+            return "fail_opposite"
+        if st == "match":
+            if not _magnitudes_compatible(unit, d1.value, d2.value):
+                return "fail_magnitude"
+            confirmed_units.add(unit)
+        else:
+            has_unconfirmed = True
+
+    for deltas_src, dims_dst, record_set, record_unit in (
+        (s1.deltas, s2.dims, confirmed_units, True),
+        (s2.deltas, s1.dims, confirmed_dims, False),
+    ):
+        for unit, d in deltas_src.items():
+            u_dim = _delta_unit_info(unit)[0]
+            if u_dim not in dims_dst:
+                continue
+            a = dims_dst[u_dim]
+            cross_linked = True
+            st = _pair_polarity_status(1 if d.value > 0 else -1, d.negated, a.sign, a.negated)
+            if st == "fail":
+                return "fail_opposite"
+            if st == "match":
+                record_set.add(unit if record_unit else u_dim)
+            else:
+                has_unconfirmed = True
+
+    if (not s1.dims and not s1.deltas) or (not s2.dims and not s2.deltas):
+        return "na"
+    if not shared_dims and not shared_units and not cross_linked:
+        return "fail_dimension"
+    if has_unconfirmed or s1.ambiguous_dims:
+        return "na"
+    if s1.dims:
+        return "pass" if all(d in confirmed_dims for d in s1.dims) else "na"
+    return "pass" if all(u in confirmed_units for u in s1.deltas) else "na"
+
+
+def _voices_compatible(v1: str | None, v2: str | None) -> bool:
+    if not v1 or not v2:
+        return True
+    a, b = v1.strip().lower(), v2.strip().lower()
+    return a == b or a in b or b in a
+
+
+def _claims_overlap_compatible(c1: Claim, c2: Claim, tolerance_s: float) -> bool:
+    overlapping = [
+        (loc, oloc)
+        for loc in c1.loci
+        for oloc in c2.loci
+        if loc.input == oloc.input
+        and _overlaps(loc.start, loc.end, oloc.start - tolerance_s, oloc.end + tolerance_s) > 0
+    ]
+    return bool(overlapping) and any(_voices_compatible(loc.voice, oloc.voice) for loc, oloc in overlapping)
+
+
+def _order_check_outcome(
+    *,
+    found_opposite: bool,
+    found_magnitude: bool,
+    found_pass: bool,
+    found_na: bool,
+    found_dimension: bool,
+) -> Check:
+    if found_opposite:
+        return Check(ORDER_CHECK, "fail", "counterbalanced run states opposite direction")
+    if found_magnitude:
+        return Check(ORDER_CHECK, "fail", "counterbalanced run states incompatible magnitude")
+    if found_pass:
+        return Check(ORDER_CHECK, "pass", "matching differs-claim in counterbalanced run")
+    if found_na:
+        return Check(ORDER_CHECK, "n/a", "time and aspect match in counterbalanced run; direction unchecked")
+    if found_dimension:
+        return Check(ORDER_CHECK, "fail", "counterbalanced run describes a different physical dimension")
+    return Check(ORDER_CHECK, "fail", "no matching differs-claim in counterbalanced run")
+
+
 def apply_order_check(
     first: Sequence[Claim],
     second: Sequence[Claim],
     tolerance_s: float = DIFFERENCE_TOLERANCE_S,
+    *,
+    second_inverted: bool = False,
 ) -> tuple[tuple[Claim, ...], tuple[Claim, ...]]:
-    """Mark counterbalanced differs-claims stable when the other run agrees."""
+    """Verify counterbalanced differs-claims by aspect, time, voice, dimension, and canonical direction."""
+    sem_first = [_extract_claim_semantics(c.text) for c in first]
+    sem_second = [
+        _flip_semantics(_extract_claim_semantics(c.text))
+        if second_inverted
+        else _extract_claim_semantics(c.text)
+        for c in second
+    ]
 
-    def stable(claim: Claim, others: Sequence[Claim]) -> Check | None:
+    def stable(
+        idx: int,
+        own: Sequence[Claim],
+        own_sems: Sequence[_ClaimSemantics],
+        others: Sequence[Claim],
+        other_sems: Sequence[_ClaimSemantics],
+    ) -> Check | None:
+        claim = own[idx]
         if claim.relation != "differs":
             return None
-        for other in others:
+        s1 = own_sems[idx]
+        flags = [False, False, False, False, False]  # opp, mag, pass, na, dim
+        for j, peer in enumerate(own):
+            if (
+                j != idx
+                and peer.relation == "differs"
+                and peer.aspect == claim.aspect
+                and _claims_overlap_compatible(claim, peer, tolerance_s)
+            ):
+                cmp_p = _compare_semantics(s1, own_sems[j])
+                if cmp_p == "fail_opposite":
+                    flags[0] = True
+                elif cmp_p == "fail_magnitude":
+                    flags[1] = True
+        for j, other in enumerate(others):
             if other.relation != "differs" or other.aspect != claim.aspect:
                 continue
-            same_input_overlap = any(
-                loc.input == oloc.input
-                and _overlaps(loc.start, loc.end, oloc.start - tolerance_s, oloc.end + tolerance_s) > 0
-                for loc in claim.loci
-                for oloc in other.loci
-            )
-            if same_input_overlap:
-                return Check(ORDER_CHECK, "pass", "matching differs-claim in counterbalanced run")
-        return Check(ORDER_CHECK, "fail", "no matching differs-claim in counterbalanced run")
+            if not _claims_overlap_compatible(claim, other, tolerance_s):
+                continue
+            cmp = _compare_semantics(s1, other_sems[j])
+            if cmp == "fail_opposite":
+                flags[0] = True
+            elif cmp == "fail_magnitude":
+                flags[1] = True
+            elif cmp == "pass":
+                flags[2] = True
+            elif cmp == "fail_dimension":
+                flags[4] = True
+            else:
+                flags[3] = True
+        return _order_check_outcome(
+            found_opposite=flags[0],
+            found_magnitude=flags[1],
+            found_pass=flags[2],
+            found_na=flags[3],
+            found_dimension=flags[4],
+        )
 
-    return _map_claims(first, lambda c: stable(c, second)), _map_claims(second, lambda c: stable(c, first))
+    return (
+        tuple(
+            _with_check(c, chk) if (chk := stable(i, first, sem_first, second, sem_second)) is not None else c
+            for i, c in enumerate(first)
+        ),
+        tuple(
+            _with_check(c, chk) if (chk := stable(i, second, sem_second, first, sem_first)) is not None else c
+            for i, c in enumerate(second)
+        ),
+    )
+
+
+@dataclass(frozen=True)
+class _DiagFact:
+    only_in: str | None
+    position: str | None
+    orig_aspect: str
+    dim: str | None
+    value: float | None
+    value_range: tuple[float, float] | None
+    layout_owner: str | None
+    fallback_sem: _ClaimSemantics
+
+
+def _float_metric(metrics: Mapping[str, Any], key: str) -> float | None:
+    raw = metrics.get(key)
+    if isinstance(raw, (int, float)) and not isinstance(raw, bool) and math.isfinite(float(raw)):
+        return float(raw)
+    return None
+
+
+def _diagnosis_fact(
+    claim: Claim,
+    diag: Mapping[str, Any] | None,
+    *,
+    pair: tuple[str, str],
+    flip: int,
+) -> _DiagFact:
+    raw_sem = _extract_claim_semantics(claim.text)
+    fallback_sem = _flip_semantics(raw_sem) if flip < 0 else raw_sem
+    if not isinstance(diag, Mapping):
+        return _DiagFact(None, None, claim.aspect, None, None, None, None, fallback_sem)
+    raw_metrics = diag.get("metrics")
+    metrics: Mapping[str, Any] = raw_metrics if isinstance(raw_metrics, Mapping) else {}
+    raw_owner = diag.get("only_in") or metrics.get("only_in")
+    only_in = str(raw_owner) if isinstance(raw_owner, str) and raw_owner else None
+    kind = str(diag.get("change_kind") or "")
+    raw_pos = diag.get("position") or metrics.get("position")
+    position = (
+        str(raw_pos)
+        if isinstance(raw_pos, str) and raw_pos
+        else ("head" if kind == "duration-head" else ("tail" if kind == "duration-tail" else None))
+    )
+    orig_aspect = str(diag.get("aspect") or claim.aspect)
+    if only_in is not None:
+        return _DiagFact(only_in, position, orig_aspect, None, None, None, None, fallback_sem)
+
+    dim: str | None = None
+    val: float | None = None
+    val_range: tuple[float, float] | None = None
+    layout_owner: str | None = None
+    for spec_kind, spec_dim, keys in _DIAG_SIGNED_SPECS:
+        if kind == spec_kind:
+            v = next((mv for k in keys if (mv := _float_metric(metrics, k)) is not None), None)
+            if v is not None and v != 0.0:
+                dim, val = spec_dim, flip * v
+            break
+    else:
+        if kind == "resonance":
+            pk, rm = _float_metric(metrics, "peak_ddb"), _float_metric(metrics, "rms_db")
+            v = pk if (pk is not None and abs(pk) >= 0.5) else rm
+            if v is not None and v != 0.0:
+                dim, val = "resonance", flip * v
+        elif kind in ("entry", "mute"):
+            dim, val = "presence", float(flip if kind == "entry" else -flip)
+        elif kind == "time-varying-dynamics":
+            lo, hi = _float_metric(metrics, "rms_db_min"), _float_metric(metrics, "rms_db_max")
+            if lo is not None and hi is not None:
+                dim, val_range = "loudness_range", ((lo, hi) if flip > 0 else (-hi, -lo))
+        elif kind == "channel-layout":
+            raw_lo = metrics.get("extra_channel_owner")
+            layout_owner = pair[0] if raw_lo == "A" else (pair[1] if raw_lo == "B" else None)
+    return _DiagFact(None, None, orig_aspect, dim, val, val_range, layout_owner, fallback_sem)
+
+
+def _compare_diag_facts(
+    c1: Claim,
+    f1: _DiagFact,
+    c2: Claim,
+    f2: _DiagFact,
+    tolerance_s: float,
+) -> str | None:
+    if f1.only_in is not None or f2.only_in is not None:
+        if f1.only_in is None or f2.only_in is None:
+            return None
+        if f1.only_in != f2.only_in:
+            return "fail_opposite" if (f1.position is not None and f1.position == f2.position) else None
+        if f1.position is not None and f2.position is not None and f1.position != f2.position:
+            return None
+        owner_overlap = any(
+            loc.input == f1.only_in
+            and oloc.input == f2.only_in
+            and _overlaps(loc.start, loc.end, oloc.start - tolerance_s, oloc.end + tolerance_s) > 0
+            for loc in c1.loci
+            for oloc in c2.loci
+        )
+        return "pass" if owner_overlap else None
+    if c1.aspect != c2.aspect and f1.orig_aspect != f2.orig_aspect:
+        return None
+    if not _claims_overlap_compatible(c1, c2, tolerance_s):
+        return None
+    if f1.layout_owner is not None and f2.layout_owner is not None:
+        return "pass" if f1.layout_owner == f2.layout_owner else "fail_opposite"
+    if f1.dim == "loudness_range" and f2.dim == "loudness_range" and f1.value_range and f2.value_range:
+        lo1, hi1 = f1.value_range
+        lo2, hi2 = f2.value_range
+        return "fail_opposite" if ((hi1 < 0 and lo2 > 0) or (lo1 > 0 and hi2 < 0)) else "pass"
+    if f1.dim is not None and f2.dim is not None:
+        if f1.dim != f2.dim:
+            return "fail_dimension"
+        if f1.value is not None and f2.value is not None:
+            return "pass" if f1.value * f2.value > 0 else "fail_opposite"
+    return _compare_semantics(f1.fallback_sem, f2.fallback_sem)
+
+
+def apply_measurement_order_check(
+    first: Sequence[Claim],
+    second: Sequence[Claim],
+    *,
+    first_diagnoses: Mapping[str, Mapping[str, Any]],
+    second_diagnoses: Mapping[str, Mapping[str, Any]],
+    first_pair: tuple[str, str] = ("A", "B"),
+    second_pair: tuple[str, str] = ("B", "A"),
+    tolerance_s: float = DIFFERENCE_TOLERANCE_S,
+) -> tuple[tuple[Claim, ...], tuple[Claim, ...]]:
+    """Verify deterministic counterbalanced diagnoses using structured owner, timebase, and signed metrics."""
+    flip_second = -1 if second_pair == (first_pair[1], first_pair[0]) else 1
+    facts_first = [_diagnosis_fact(c, first_diagnoses.get(c.id), pair=first_pair, flip=1) for c in first]
+    facts_second = [
+        _diagnosis_fact(c, second_diagnoses.get(c.id), pair=second_pair, flip=flip_second) for c in second
+    ]
+
+    def check_one(
+        claim: Claim,
+        fact: _DiagFact,
+        others: Sequence[Claim],
+        other_facts: Sequence[_DiagFact],
+    ) -> Check | None:
+        if claim.relation != "differs":
+            return None
+        flags = [False, False, False, False]  # opp, pass, na, dim
+        for other, ofact in zip(others, other_facts, strict=True):
+            if other.relation != "differs":
+                continue
+            cmp = _compare_diag_facts(claim, fact, other, ofact, tolerance_s)
+            if cmp is None:
+                continue
+            if cmp == "fail_opposite":
+                flags[0] = True
+            elif cmp == "pass":
+                flags[1] = True
+            elif cmp == "fail_dimension":
+                flags[3] = True
+            else:
+                flags[2] = True
+        return _order_check_outcome(
+            found_opposite=flags[0],
+            found_magnitude=False,
+            found_pass=flags[1],
+            found_na=flags[2],
+            found_dimension=flags[3],
+        )
+
+    return (
+        tuple(
+            _with_check(c, chk) if (chk := check_one(c, f, second, facts_second)) is not None else c
+            for c, f in zip(first, facts_first, strict=True)
+        ),
+        tuple(
+            _with_check(c, chk) if (chk := check_one(c, f, first, facts_first)) is not None else c
+            for c, f in zip(second, facts_second, strict=True)
+        ),
+    )
 
 
 def filter_order_consistent(
@@ -873,7 +1531,12 @@ def apply_atomic_checks(
             out.append(claim)
             continue
         entry = scores[claim.id]
-        p_audio = float(entry.get("p_audio", 0.5))
+        raw_audio = entry.get("p_audio")
+        if raw_audio is None or not math.isfinite(float(raw_audio)):
+            chk_tuple = (*claim.checks, Check(ATOMIC_CHECK, "n/a", "decision-1 p_audio unavailable"))
+            out.append(replace(claim, checks=chk_tuple, status=derive_status(claim.loci, chk_tuple)))
+            continue
+        p_audio = float(raw_audio)
         checks = list(claim.checks)
         basis = claim.basis
         p_text = entry.get("p_text_only")
@@ -1021,6 +1684,30 @@ _OMIT_IF_NONE: tuple[tuple[type, str], ...] = (
 )
 
 
+def _positive_ndigits(value: float, base: int = 3) -> int | None:
+    for ndigits in range(base, 10):
+        if round(value, ndigits) > 0.0:
+            return ndigits
+    return None
+
+
+def _round_positive(value: float, base: int = 3) -> float:
+    if value <= 0.0:
+        return round(value, base)
+    ndigits = _positive_ndigits(value, base)
+    return round(value, ndigits) if ndigits is not None else value
+
+
+def _round_strict_span(start: float, end: float, base: int = 3) -> tuple[float, float]:
+    if end <= start:
+        return round(start, base), round(end, base)
+    for ndigits in range(base, 10):
+        rs, re_ = round(start, ndigits), round(end, ndigits)
+        if re_ > rs:
+            return rs, re_
+    return start, end
+
+
 def _encode_value(value: object) -> object:
     if isinstance(value, bool):
         return value
@@ -1037,12 +1724,34 @@ def _encode_value(value: object) -> object:
 
 def _encode_record(obj: object) -> dict[str, Any]:
     cls = type(obj)
+    span_override: tuple[float, float] | None = None
+    if isinstance(obj, (Focus, Locus, BriefLocus)) and obj.end > obj.start:
+        span_override = _round_strict_span(obj.start, obj.end)
     out: dict[str, Any] = {}
     for field in fields(cast(Any, type(obj))):
         value = getattr(obj, field.name)
         if value is None and (cls, field.name) in _OMIT_IF_NONE:
             continue
-        out[field.name] = _encode_value(value)
+        if span_override is not None and field.name == "start":
+            out[field.name] = span_override[0]
+        elif span_override is not None and field.name == "end":
+            out[field.name] = span_override[1]
+        elif (
+            isinstance(obj, (Transport, AudioFormat))
+            and field.name == "duration_s"
+            and isinstance(value, float)
+        ):
+            out[field.name] = _round_positive(value)
+        elif (
+            isinstance(obj, Transport)
+            and field.name == "offset_s"
+            and isinstance(value, float)
+            and 0.0 < obj.duration_s < 0.001
+        ):
+            nd = _positive_ndigits(obj.duration_s)
+            out[field.name] = round(value, nd) if nd is not None else value
+        else:
+            out[field.name] = _encode_value(value)
     return out
 
 

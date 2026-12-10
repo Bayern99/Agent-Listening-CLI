@@ -1,5 +1,14 @@
 # Changelog
 
+## [2.3.0] - 2026-12-10
+
+Adds host-agent routing and deterministic visual probes, strengthens audio comparison and evidence verification, and hardens evaluation provenance and release checks. Runtime dependencies remain `numpy` and `soundfile`; the evidence schema remains v1.
+
+- **Host and visual routing**: Added `--preset host` and `--visual-probe auto|always|never`, with hash-bound `SPEC`/`SPEC_DIFF` PNG measurements, explicit deferral on unresolved host queries, and hearing-provenance checks for multimodal claims. OpenAI-compatible endpoints can reject images or switch supported audio formats without silently dropping evidence.
+- **Audio and review verification**: Improved streamed multi-channel comparison, anti-phase/lag handling, unmatched-head/tail detection, mixed-sample-rate behavior, long-span diagnosis, and visual-span time alignment. Counterbalanced claims, review verdicts, and STL protection failures now receive consistent deterministic checks, including on recheck.
+- **Sidecar bounds and abstention**: Added source-bound cache identity, grouped-source voice accounting, culture-neutral motif measurements, explicit extractor coverage, and local/host abstention without fabricated completion. Serving gates use pilot-audited heuristic confidence/margin thresholds, not a formal route-risk guarantee.
+- **Evaluation and release integrity**: Added run/slot identity checks, recording-group cross-fold separation, cache provenance, incomplete-result rejection, and uncertified legacy-result labeling. CI now runs eval tests, enforces a wheel strictly below 150,000 bytes, installs and smokes the wheel, and requires the evidence mutation score to remain at least 80%.
+
 ## [2.2.0] - 2026-12-09
 
 Adds multi-preset execution (`--preset cloud|local|hybrid|max`), OpenAI-compatible local/LAN multimodal endpoints (`--endpoint`), an optional decoupled Tier 0.5 neural-symbolic HTTP sidecar (`--sidecar`) with Conformal Risk Control (CRC) routing, and 8–63x end-to-end DSP/CLI/MPS acceleration. Runtime dependencies stay strictly `numpy` and `soundfile`, and `evidence-1.schema.json` remains v1.
@@ -35,6 +44,7 @@ Full architecture release replacing the offline MIR stack (`0.2.0`) and upgradin
 
 Initial local artifact-first CLI (`solo`, `stem`, `full_mix`, Music IR 0.2, JAMS, Essentia, all-in-one, Demucs, Basic Pitch). Removed in 2.0.0.
 
+[2.3.0]: https://github.com/Bayern99/Agent-Listening-CLI/compare/v2.2.0...v2.3.0
 [2.2.0]: https://github.com/Bayern99/Agent-Listening-CLI/compare/v2.1.0...v2.2.0
 [2.1.0]: https://github.com/Bayern99/Agent-Listening-CLI/compare/v2.0.0...v2.1.0
 [2.0.0]: https://github.com/Bayern99/Agent-Listening-CLI/compare/v0.2.0...v2.0.0

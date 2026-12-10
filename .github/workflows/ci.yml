@@ -24,6 +24,17 @@ jobs:
       - run: uv run pytest -q
       - name: Build distribution
         run: uv build
+      - name: Enforce wheel size < 150 KB
+        run: |
+          uv run python - <<'PY'
+          from pathlib import Path
+          wheels = sorted(Path("dist").glob("agent_listening-*.whl"))
+          assert len(wheels) == 1, f"expected 1 wheel, found {wheels}"
+          size = wheels[0].stat().st_size
+          limit = 150_000
+          print(f"{wheels[0].name}: {size} bytes ({size / 1024:.1f} KiB, limit {limit} bytes)")
+          assert size < limit, f"wheel {size} bytes >= {limit} bytes (150 KB)"
+          PY
       - name: Install and smoke the wheel outside the checkout
         shell: bash
         run: |
@@ -52,3 +63,55 @@ jobs:
             code=$?
             test "$code" -eq 3
           fi
+
+  eval:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+        with:
+          version: "0.10.0"
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - run: uv sync --locked --group eval --python 3.11
+      - name: Run evaluation suite
+        run: uv run --group eval pytest -q eval
+
+  mutation:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+        with:
+          version: "0.10.0"
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - run: uv sync --locked --python 3.11
+      - name: Enforce mutmut >= 80% on src/agent_listening/evidence.py
+        run: |
+          rm -f .mutmut-cache
+          uv run mutmut run --CI --no-progress
+          uv run python - <<'PY'
+          import subprocess
+          def count(status: str) -> int:
+              out = subprocess.check_output(["uv", "run", "mutmut", "result-ids", status], text=True).strip()
+              return len(out.split()) if out else 0
+          killed = count("killed")
+          survived = count("survived")
+          timeout = count("timeout")
+          suspicious = count("suspicious")
+          untested = count("untested")
+          skipped = count("skipped")
+          total = killed + survived + timeout + suspicious + untested + skipped
+          assert total > 0, "no mutants generated"
+          assert untested == 0, f"{untested} mutants left untested"
+          score = killed / total
+          print(
+              f"mutmut evidence.py: {killed}/{total} killed ({score:.2%}), "
+              f"survived={survived}, timeout={timeout}, suspicious={suspicious}"
+          )
+          assert score >= 0.80, f"mutation score {score:.2%} < 80.00%"
+          PY

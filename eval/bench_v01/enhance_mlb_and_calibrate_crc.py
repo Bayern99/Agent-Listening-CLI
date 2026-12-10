@@ -1,19 +1,17 @@
-"""Post-Track-A MLB calibrated evaluation + Pilot-only CRC calibration & Risk-Coverage curves.
+"""Fit MusicListenBench Track A with grouped cross-validation and report risk-coverage curves.
 
-1. Evaluates commercial-safe Track A (Dettato 20M + Beat This! + DSP) on all 640 MusicListenBench
-   FLIP/STAY clips using outlier-robust log-compressed features + GroupKFold(5) + inner Temperature
-   Scaling (plus fast DSP onset-envelope tempo ratio for Q4_rhythm & spectral envelope for Q3_timbre).
-2. Calibrates Conformal Risk Control (CRC) thresholds STRICTLY on Benchmark v0.1 CV + Agent Listening
-   `pilot` split (ZERO Holdout-100 tuning!) and writes locked `sidecar/crc_calibration.json`.
-3. Produces full Risk-Coverage curves & AURC for Tier 0.5 -> Tier 1 Decision-1 -> Tier 2 Gemini 4.
+The optional pilot run checks heuristic sidecar thresholds with a 45-second analysis window.
+Only --write-sidecar-config writes those thresholds to the serving configuration.
 """
 
 from __future__ import annotations
 
+import argparse
 import json
 import math
 import os
 import sys
+import time
 import warnings
 from collections import defaultdict
 from pathlib import Path
@@ -32,6 +30,8 @@ sys.path.insert(0, str(ROOT / "sidecar"))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(0, str(ROOT / "eval"))
 
+import cache_provenance  # noqa: E402
+import cv_splits  # noqa: E402
 import scorer  # noqa: E402
 import tier05_engine  # noqa: E402
 
@@ -191,7 +191,11 @@ def _q4_polarity(prompt: str) -> float:
 
 def _transform_feature_matrix(task: str, rows: list[dict[str, Any]]) -> tuple[np.ndarray, list[str]]:
     """Apply physics-grounded outlier-robust log/clip transforms before linear/calibrated scoring."""
-    feat_keys = sorted(k for k, v in rows[0]["features"].items() if isinstance(v, (int, float)) or v is None)
+    feat_keys = sorted(
+        k
+        for k, v in rows[0]["features"].items()
+        if (isinstance(v, (int, float)) and not isinstance(v, bool)) or v is None
+    )
     mat: list[list[float]] = []
     for r in rows:
         f = r["features"]
@@ -226,34 +230,152 @@ def _transform_feature_matrix(task: str, rows: list[dict[str, Any]]) -> tuple[np
     return np.asarray(mat, dtype=np.float64), out_keys
 
 
-def run_enhanced_track_a_mlb() -> dict[str, Any]:
-    manifest = json.loads((BENCH_DIR / "manifest.json").read_text(encoding="utf-8"))
-    by_id = {s["sample_id"]: s for s in manifest["samples"]}
-    ta_path = BENCH_DIR / "track_a_mlb_features.json"
-    rows = json.loads(ta_path.read_text(encoding="utf-8"))
-    assert len(rows) == 640, f"Expected 640 MLB rows, got {len(rows)}"
-
-    # Sync official prompt & gold from manifest onto cached Track A features
-    for r in rows:
-        s = by_id[r["sample_id"]]
-        r["prompt"] = str(s.get("prompt") or "")
-        r["gold"] = str(s["gold"])
-        if (
-            r["task"] in ("Q4_rhythm", "Q3_timbre")
-            and "onset_warp_log_rho" not in r["features"]
-            and "d2_spec_cos" not in r["features"]
-        ):
-            wav = BENCH_DIR / s["audio_relpath"]
-            y, sr, _ = tier05_engine._load_mono(wav)
-            ya, yb = tier05_engine.split_mlb_clips(y, sr)
-            if r["task"] == "Q4_rhythm":
-                r["features"].update(_onset_env_tempo_ratio(ya, yb, sr))
+def extract_enhanced_track_a_mlb_features(
+    mlb_samples: list[dict[str, Any]],
+    *,
+    audio_root: Path,
+    out_dir: Path,
+    device: str = "auto",
+) -> list[dict[str, Any]]:
+    """Freshly extract Track A MLB features + enhanced Q3/Q4 DSP from raw audio with v2 provenance."""
+    engine = tier05_engine.Tier05Engine(device=device)
+    engine.load()
+    print(f"==> [Track A] Freshly extracting {len(mlb_samples)} MLB clips on device={engine.device}...")
+    out_dir.mkdir(parents=True, exist_ok=True)
+    checkpoint_path = out_dir / "track_a_mlb_features.json"
+    rows: list[dict[str, Any]] = []
+    t_start = time.monotonic()
+    for idx, s in enumerate(mlb_samples):
+        sid = str(s["sample_id"])
+        wav = audio_root / s["audio_relpath"]
+        ident = cache_provenance.compute_audio_identity(wav, is_mlb=True, include_24k=True)
+        if s.get("sha256") and ident["sha256"] != s["sha256"]:
+            raise ValueError(
+                f"[TrackA] On-disk audio SHA-256 mismatch for {sid}: "
+                f"disk={ident['sha256']} != manifest={s['sha256']}"
+            )
+        t0 = time.monotonic()
+        feat = engine.extract_mlb_pair_features(wav, s["task"])
+        features = dict(feat["features"])
+        if s["task"] in ("Q3_timbre", "Q4_rhythm"):
+            y_nat, sr_nat, _ = tier05_engine._load_mono(wav)
+            ya, yb = tier05_engine.split_mlb_clips(y_nat, sr_nat)
+            if s["task"] == "Q4_rhythm":
+                features.update(_onset_env_tempo_ratio(ya, yb, sr_nat))
             else:
-                r["features"].update(_timbre_extra_features(ya, yb, sr))
+                features.update(_timbre_extra_features(ya, yb, sr_nat))
+        lat = round(time.monotonic() - t0, 3)
+        rows.append(
+            {
+                "provenance_schema": cache_provenance.TRACK_A_PROVENANCE_SCHEMA,
+                "extractor": {
+                    "engine_version": tier05_engine.ENGINE_VERSION,
+                    "device": engine.device,
+                    "split_method": cache_provenance.MLB_SPLITTER_VERSION,
+                    "enhanced_dsp": True,
+                    "enhanced_dsp_version": "v1",
+                },
+                "sample_id": sid,
+                "item_id": s["item_id"],
+                "subset": s["subset"],
+                "split": "real" if s["subset"].startswith("real") else "rendered",
+                "task": s["task"],
+                "kind": s["kind"],
+                "factor": s["factor"],
+                "prompt": str(s.get("prompt") or ""),
+                "gold": str(s["gold"]),
+                "cv_fold": int(s["cv_fold"]),
+                "cv_group_id": s.get("cv_group_id"),
+                "recording_group_id": s["recording_group_id"],
+                "audio_relpath": s["audio_relpath"],
+                **ident,
+                "latency_s": lat,
+                "features": features,
+                "zero_shot_probs": feat["zero_shot_probs"],
+                "zero_shot_pred": feat["zero_shot_pred"],
+            }
+        )
+        if (idx + 1) % 40 == 0 or (idx + 1) == len(mlb_samples):
+            elapsed = time.monotonic() - t_start
+            print(f"    [Track A extract] {idx + 1}/{len(mlb_samples)} ({elapsed:.1f}s)", flush=True)
+            checkpoint_path.write_text(json.dumps(rows, indent=2), encoding="utf-8")
+    return rows
 
-    # Save enriched commercial-safe features
-    ta_path.write_text(json.dumps(rows, indent=2), encoding="utf-8")
-    (REPO_BENCH_DIR / "track_a_mlb_features.json").write_text(json.dumps(rows, indent=2), encoding="utf-8")
+
+def run_enhanced_track_a_mlb(
+    *,
+    manifest_path: Path | None = None,
+    features_in: Path | None = None,
+    audio_root: Path | None = None,
+    out_dir: Path | None = None,
+    extract_from_audio: bool = False,
+    device: str = "auto",
+    write_repo: bool = False,
+) -> dict[str, Any]:
+    m_path = manifest_path or (BENCH_DIR / "manifest.json")
+    manifest = json.loads(m_path.read_text(encoding="utf-8"))
+    mlb_samples = [s for s in manifest["samples"] if s["dataset"] == "MusicListenBench"]
+    a_root = audio_root or BENCH_DIR
+    target_dir = out_dir or BENCH_DIR
+    target_dir.mkdir(parents=True, exist_ok=True)
+    ta_out = target_dir / "track_a_mlb_features.json"
+
+    if extract_from_audio:
+        rows = extract_enhanced_track_a_mlb_features(
+            mlb_samples, audio_root=a_root, out_dir=target_dir, device=device
+        )
+        provenance_audit = cache_provenance.validate_track_a_feature_rows(
+            rows,
+            mlb_samples,
+            audio_root=a_root,
+            require_enhanced_dsp=True,
+            verify_audio_on_disk=False,
+            require_exact_order=True,
+        )
+        provenance_audit["reextracted_from_raw_audio"] = True
+    else:
+        ta_in = features_in or (BENCH_DIR / "track_a_mlb_features.json")
+        raw_rows = json.loads(ta_in.read_text(encoding="utf-8"))
+        # Strictly validate provenance, IDs, order, audio/segment hashes, and extractor identity.
+        provenance_audit = cache_provenance.validate_track_a_feature_rows(
+            raw_rows,
+            mlb_samples,
+            audio_root=a_root,
+            require_enhanced_dsp=True,
+            verify_audio_on_disk=True,
+            require_exact_order=True,
+        )
+        provenance_audit["reextracted_from_raw_audio"] = False
+        provenance_audit["source_features_path"] = str(ta_in)
+        provenance_audit["source_features_sha256"] = cache_provenance.sha256_file(ta_in)
+        by_id = {str(r["sample_id"]): r for r in raw_rows}
+        rows = []
+        for s in mlb_samples:
+            r = dict(by_id[str(s["sample_id"])])
+            # Sync only CV split assignment after strict provenance validation.
+            r["cv_fold"] = int(s["cv_fold"])
+            r["cv_group_id"] = s.get("cv_group_id")
+            r["recording_group_id"] = s["recording_group_id"]
+            if "constituent_audio_hashes" in s:
+                r["constituent_audio_hashes"] = list(s["constituent_audio_hashes"])
+            if "silent_segments_excluded" in s:
+                r["silent_segments_excluded"] = list(s["silent_segments_excluded"])
+            rows.append(r)
+
+    leak_audit = cv_splits.verify_zero_cross_fold_leakage(rows)
+    if not leak_audit["zero_leakage"]:
+        raise AssertionError(
+            f"MLB cross-fold leakage detected before calibrated fitting: {leak_audit['leaks']}"
+        )
+    sufficiency = cv_splits.audit_cv_sufficiency(rows, n_splits=5, require_nested_inner=True)
+
+    # Save provenance-bound commercial-safe features
+    ta_out.write_text(json.dumps(rows, indent=2), encoding="utf-8")
+    provenance_audit["output_features_sha256"] = cache_provenance.sha256_file(ta_out)
+    if write_repo:
+        (REPO_BENCH_DIR / "track_a_mlb_features.json").write_text(
+            json.dumps(rows, indent=2), encoding="utf-8"
+        )
 
     # 1. Pure Zero-Shot Physics scoring (using our physical 1-semitone Q1 rule + onset warp Q4 rule)
     zs_records: list[dict[str, Any]] = []
@@ -302,28 +424,42 @@ def run_enhanced_track_a_mlb() -> dict[str, Any]:
         )
     zs_sc = scorer.score_musiclistenbench(zs_records)
 
-    # 2. GroupKFold(5) Outlier-Robust Calibrated Logistic + Inner Temperature Scaling
+    # 2. GroupKFold(5) Outlier-Robust Calibrated Logistic + Nested Inner-OOF Temperature Scaling
     cal_records: list[dict[str, Any]] = []
     temps: dict[str, list[float]] = defaultdict(list)
     for t in ("Q1_melody", "Q2_harmony", "Q3_timbre", "Q4_rhythm"):
-        t_rows = [r for r in rows if r["task"] == t]
+        t_rows = sorted((r for r in rows if r["task"] == t), key=lambda r: str(r["sample_id"]))
         X, _ = _transform_feature_matrix(t, t_rows)
         y = np.array([0 if r["gold"] == "A" else 1 for r in t_rows], dtype=np.int64)
         folds = np.array([int(r["cv_fold"]) for r in t_rows], dtype=np.int64)
-        for val_f in sorted(set(folds.tolist())):
+        unique_folds = sorted(set(folds.tolist()))
+        if len(unique_folds) < 2:
+            raise ValueError(f"[TrackA] Insufficient CV folds for {t}: {unique_folds}")
+        for val_f in unique_folds:
             tr_m = folds != val_f
             va_m = folds == val_f
+            if len(set(y[tr_m].tolist())) < 2:
+                raise ValueError(f"[TrackA] Single-class training fold for {t} fold={val_f}")
             tr_idxs = np.where(tr_m)[0]
             tr_folds = folds[tr_idxs]
-            in_f = sorted(set(tr_folds.tolist()))[0]
-            in_tr = tr_folds != in_f
-            in_cal = tr_folds == in_f
-
-            sc_in = RobustScaler()
-            clf_in = LogisticRegression(C=0.5, max_iter=500, random_state=val_f)
-            clf_in.fit(sc_in.fit_transform(X[tr_idxs[in_tr]]), y[tr_idxs[in_tr]])
-            dec_cal = clf_in.decision_function(sc_in.transform(X[tr_idxs[in_cal]]))
-            t_star = scorer.fit_temperature(np.stack([-dec_cal, dec_cal], axis=1), y[tr_idxs[in_cal]])
+            inner_folds = sorted(set(tr_folds.tolist()))
+            t_star = 1.0
+            if len(inner_folds) >= 2:
+                in_logits = np.zeros((len(tr_idxs), 2), dtype=np.float64)
+                in_valid = np.zeros(len(tr_idxs), dtype=bool)
+                for in_f in inner_folds:
+                    in_tr = tr_folds != in_f
+                    in_cal = tr_folds == in_f
+                    if np.sum(in_tr) < 4 or np.sum(in_cal) < 1 or len(set(y[tr_idxs[in_tr]].tolist())) < 2:
+                        continue
+                    sc_in = RobustScaler()
+                    clf_in = LogisticRegression(C=0.5, max_iter=500, random_state=val_f * 10 + in_f)
+                    clf_in.fit(sc_in.fit_transform(X[tr_idxs[in_tr]]), y[tr_idxs[in_tr]])
+                    dec_cal = clf_in.decision_function(sc_in.transform(X[tr_idxs[in_cal]]))
+                    in_logits[in_cal] = np.stack([-dec_cal, dec_cal], axis=1)
+                    in_valid[in_cal] = True
+                if int(np.sum(in_valid)) >= 6:
+                    t_star = scorer.fit_temperature(in_logits[in_valid], y[tr_idxs[in_valid]])
             temps[t].append(round(t_star, 3))
 
             sc = RobustScaler()
@@ -370,6 +506,15 @@ def run_enhanced_track_a_mlb() -> dict[str, Any]:
         ca = cal_sc["by_task"][t]["overall"]["rate"]
         print(f"    {t:12s}: zs_joint={zj:.1%} | cal_joint={cj:.1%} | cal_acc={ca:.1%}")
     return {
+        "manifest_sha256": manifest["manifest_sha256"],
+        "provenance": provenance_audit,
+        "cv_leakage_audit": leak_audit,
+        "cv_sufficiency": sufficiency,
+        "fit_config": {
+            "scaler": "RobustScaler (fit strictly inside each train fold)",
+            "classifier": "LogisticRegression(C=0.5, max_iter=500, random_state=fold)",
+            "temperature_scaling": "nested_inner_oof_all_inner_folds",
+        },
         "zero_shot_physics": zs_sc,
         "groupkfold_calibrated": cal_sc,
         "median_temperatures": {t: round(float(np.median(v)), 3) for t, v in temps.items()},
@@ -377,7 +522,7 @@ def run_enhanced_track_a_mlb() -> dict[str, Any]:
     }
 
 
-def calibrate_pilot_crc() -> dict[str, Any]:
+def calibrate_pilot_crc(*, write_sidecar_config: bool = False) -> dict[str, Any]:
     """Calibrate CRC thresholds & Risk-Coverage on `pilot` + Benchmark v0.1 CV.
 
     NEVER reads any Holdout-100 file!
@@ -503,8 +648,12 @@ def calibrate_pilot_crc() -> dict[str, Any]:
     crc_config = {
         "schema": "agent-listening/crc-calibration/v1",
         "calibration_source": (
-            "Agent Listening pilot (13 choice slots) + Benchmark v0.1 GroupKFold CV (ZERO holdout data)"
+            "Agent Listening pilot choice cases, 45-second engine configuration, fixed temperatures"
         ),
+        "threshold_basis": "heuristic_pilot_checked",
+        "risk_guarantee": False,
+        "calibrated_on_serving_planner": False,
+        "unobserved_families": sorted(set(locked_thresholds) - set(fam_stats)),
         "crc_alpha": 0.10,
         "temperatures": {
             "pitch_contour": 1.0,
@@ -520,10 +669,13 @@ def calibrate_pilot_crc() -> dict[str, Any]:
         "thresholds": locked_thresholds,
         "pilot_family_audit": dict(fam_stats),
     }
-    (ROOT / "sidecar" / "crc_calibration.json").write_text(
-        json.dumps(crc_config, indent=2) + "\n", encoding="utf-8"
-    )
-    print("Wrote locked sidecar/crc_calibration.json (strictly pilot-calibrated!)")
+    if write_sidecar_config:
+        (ROOT / "sidecar" / "crc_calibration.json").write_text(
+            json.dumps(crc_config, indent=2) + "\n", encoding="utf-8"
+        )
+        print("Wrote sidecar/crc_calibration.json (pilot-audited heuristic thresholds)")
+    else:
+        print("Skipped overwriting sidecar/crc_calibration.json (pass --write-sidecar-config to update)")
 
     return {
         "pilot_choice_rows": pilot_rows,
@@ -534,7 +686,43 @@ def calibrate_pilot_crc() -> dict[str, Any]:
 
 
 def main() -> None:
-    mlb_out = run_enhanced_track_a_mlb()
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--manifest", default="", help="Path to manifest.json")
+    parser.add_argument(
+        "--features-in", default="", help="Path to provenance-bound track_a_mlb_features.json"
+    )
+    parser.add_argument("--audio-root", default="", help="Root directory containing audio_relpath files")
+    parser.add_argument("--out-dir", default="", help="Directory to write recomputed artifacts")
+    parser.add_argument(
+        "--extract-from-audio",
+        action="store_true",
+        help="Re-extract all Track A MLB features directly from raw audio with v2 provenance",
+    )
+    parser.add_argument("--device", default="auto", help="Device for fresh extraction (auto/mps/cpu)")
+    parser.add_argument("--skip-pilot-crc", action="store_true", help="Skip pilot MPS re-run")
+    parser.add_argument("--write-repo", action="store_true", help="Also overwrite eval/bench_v01/ files")
+    parser.add_argument(
+        "--write-sidecar-config",
+        action="store_true",
+        help="Also overwrite sidecar/crc_calibration.json",
+    )
+    args = parser.parse_args()
+
+    manifest_path = Path(args.manifest) if args.manifest else (BENCH_DIR / "manifest.json")
+    features_in = Path(args.features_in) if args.features_in else None
+    audio_root = Path(args.audio_root) if args.audio_root else BENCH_DIR
+    out_dir = Path(args.out_dir) if args.out_dir else BENCH_DIR
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    mlb_out = run_enhanced_track_a_mlb(
+        manifest_path=manifest_path,
+        features_in=features_in,
+        audio_root=audio_root,
+        out_dir=out_dir,
+        extract_from_audio=args.extract_from_audio,
+        device=args.device,
+        write_repo=args.write_repo,
+    )
     mlb_summary = {k: v for k, v in mlb_out.items() if k != "cal_records"}
     # Also compute Risk-Coverage & CRC curve on the 640-clip MusicListenBench CV set!
     cal_recs = mlb_out["cal_records"]
@@ -550,18 +738,26 @@ def main() -> None:
         f"emp_risk={mlb_crc['0.1']['conditional_crc']['cond_emp_risk']:.3f}"
     )
 
-    pilot_crc = calibrate_pilot_crc()
+    pilot_crc = (
+        None if args.skip_pilot_crc else calibrate_pilot_crc(write_sidecar_config=args.write_sidecar_config)
+    )
     out = {
-        "schema": "agent-listening/mlb-and-crc-calibration/v0.1",
+        "schema": "agent-listening/mlb-and-crc-calibration/v0.2",
+        "manifest_sha256": mlb_out["manifest_sha256"],
+        "provenance": mlb_out["provenance"],
+        "cv_leakage_audit": mlb_out["cv_leakage_audit"],
+        "cv_sufficiency": mlb_out["cv_sufficiency"],
+        "fit_config": mlb_out["fit_config"],
         "mlb_enhanced_track_a": mlb_summary,
         "mlb_risk_coverage": {k: v for k, v in mlb_rc.items() if k != "points"},
         "mlb_crc_by_alpha": mlb_crc,
         "pilot_crc": pilot_crc,
     }
     text = json.dumps(out, indent=2, ensure_ascii=False) + "\n"
-    (BENCH_DIR / "crc_calibration_report.json").write_text(text, encoding="utf-8")
-    (REPO_BENCH_DIR / "crc_calibration_report.json").write_text(text, encoding="utf-8")
-    print("Wrote eval/bench_v01/crc_calibration_report.json")
+    (out_dir / "crc_calibration_report.json").write_text(text, encoding="utf-8")
+    if args.write_repo:
+        (REPO_BENCH_DIR / "crc_calibration_report.json").write_text(text, encoding="utf-8")
+    print(f"Wrote {out_dir / 'crc_calibration_report.json'}")
 
 
 if __name__ == "__main__":

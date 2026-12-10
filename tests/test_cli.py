@@ -6,6 +6,7 @@ import subprocess
 import sys
 from pathlib import Path
 
+import jsonschema
 import numpy as np
 import pytest
 import soundfile as sf
@@ -14,6 +15,7 @@ from conftest import FAKE_GEMINI, read_log
 
 ROOT = Path(__file__).resolve().parent.parent
 SRC = ROOT / "src"
+SCHEMA = json.loads((SRC / "agent_listening" / "evidence-1.schema.json").read_text())
 SR = 48000
 
 
@@ -57,7 +59,7 @@ def test_version():
     env, _ = _env(Path.cwd())
     proc = _run(["--version"], env)
     assert proc.returncode == 0
-    assert proc.stdout.strip() == "agent-listening 2.2.0"
+    assert proc.stdout.strip() == "agent-listening 2.3.0"
 
 
 def test_hear_emits_valid_evidence(tmp_path):
@@ -1083,6 +1085,7 @@ def test_compare_auto_direct_voi_probe_uses_diagnostic_transforms_and_order_gate
                 "loci": [{"clip": "A", "start": 1.0, "end": 2.0}],
                 "relation": "differs",
                 "basis": "audio",
+                "evidence_source": "heard",
                 "confidence": "high",
             }
         ],
@@ -1180,6 +1183,7 @@ def test_compare_hard_interception_does_not_leak_unscreened_summary(tmp_path):
     a, b = _compare_pair(tmp_path, [(1.0, 2.5, 3.0)])
     bad_mushra_main = {
         "summary": "LEAKED_MUSHRA_MAIN_SUMMARY",
+        "answer": "Unscreened answer",
         "hidden_ref_label": "C1",
         "hidden_anchor_label": "C1",
         "claims": [
@@ -1207,6 +1211,7 @@ def test_compare_hard_interception_does_not_leak_unscreened_summary(tmp_path):
     ev = json.loads(proc.stdout)
     assert "LEAKED_MUSHRA_MAIN_SUMMARY" not in ev["summary"]
     assert "LEAKED_MUSHRA_FU_SUMMARY" not in ev["summary"]
+    assert ev["answer"] is None
     assert "MUSHRA" in ev["summary"]
     (tmp_path / "fake-gemini.log").unlink(missing_ok=True)
 
@@ -1792,6 +1797,7 @@ def test_compare_lagged_res_probe_maps_to_b_time_base(tmp_path):
                 "loci": [{"clip": "RES", "start": 2.0 - start_a, "end": 3.0 - start_a}],
                 "relation": "differs",
                 "basis": "audio",
+                "evidence_source": "heard",
                 "confidence": "high",
             }
         ],
@@ -1905,6 +1911,7 @@ def test_three_tier_conformal_ask_and_dual_channel_context_attribution(tmp_path)
                         "loci": [{"clip": "A", "start": 0.0, "end": 2.0}],
                         "relation": "none",
                         "basis": "audio",
+                        "evidence_source": "heard",
                         "confidence": "high",
                     }
                 ],
@@ -1986,6 +1993,7 @@ def test_three_tier_conformal_ask_and_dual_channel_context_attribution(tmp_path)
                         "loci": [{"clip": "A", "start": 0.0, "end": 2.0}],
                         "relation": "differs",
                         "basis": "audio",
+                        "evidence_source": "heard",
                         "confidence": "high",
                     }
                 ],
@@ -2302,3 +2310,1258 @@ def test_ask_long_perceptual_skips_full_wire_encoding(tmp_path):
     assert files
     assert not any("-wire-full-" in name for name in files)
     assert all("-wire-excerpt-" in name for name in files)
+
+
+def test_out_protects_all_inputs_aliases_non_dir_parent_and_atomic_race(tmp_path):
+    """--out refuses brief/context/stem/symlinks/hardlinks, non-dir parents, and races atomically."""
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+    from unittest.mock import patch
+
+    from agent_listening import cli
+
+    wav = _sine(tmp_path / "a.wav", seconds=1.0)
+    brief = tmp_path / "brief.json"
+    brief.write_text('{"goals": ["Retain steady tone"]}', encoding="utf-8")
+    notes = tmp_path / "notes.txt"
+    notes.write_text("Composer notes.", encoding="utf-8")
+    notes_sym = tmp_path / "notes_sym.txt"
+    notes_sym.symlink_to(notes)
+    notes_hard = tmp_path / "notes_hard.txt"
+    os.link(notes, notes_hard)
+    stem_a = _sine(tmp_path / "s_a.wav", seconds=1.0)
+    stem_b = _sine(tmp_path / "s_b.wav", freq=500.0, seconds=1.0)
+    reg_file = tmp_path / "regular-file"
+    reg_file.write_text("plain file", encoding="utf-8")
+    env, _ = _env(tmp_path)
+
+    for argv, protected in [
+        (["review", str(wav), "--brief", str(brief), "--dry-run", "--out", str(brief), "--overwrite"], brief),
+        (["hear", str(wav), "--context", str(notes), "--dry-run", "--out", str(notes), "--overwrite"], notes),
+        (
+            ["hear", str(wav), "--context", str(notes), "--dry-run", "--out", str(notes_sym), "--overwrite"],
+            notes,
+        ),
+        (
+            ["hear", str(wav), "--context", str(notes), "--dry-run", "--out", str(notes_hard), "--overwrite"],
+            notes,
+        ),
+        (
+            [
+                "compare",
+                str(wav),
+                str(stem_b),
+                "--stem",
+                f"lead={stem_a}:{notes}",
+                "--dry-run",
+                "--out",
+                str(notes),
+                "--overwrite",
+            ],
+            notes,
+        ),
+    ]:
+        before = protected.read_bytes()
+        proc = _run(argv, env)
+        assert proc.returncode == 2, (argv, proc.stdout, proc.stderr)
+        assert protected.read_bytes() == before
+
+    # Non-directory parent fails cleanly with JSON error, no traceback.
+    p_parent = _run(["hear", str(wav), "--dry-run", "--out", str(reg_file / "out.json")], env)
+    assert p_parent.returncode == 2
+    assert "not a directory" in json.loads(p_parent.stderr)["error"]
+
+    # Concurrent no-clobber write: exactly one writer succeeds.
+    dest = tmp_path / "raced.json"
+    real_link = os.link
+    barrier = Barrier(2, timeout=4)
+
+    def sync_link(src, dst):
+        if Path(dst) == dest:
+            barrier.wait()
+        return real_link(src, dst)
+
+    outcomes: list[str] = []
+    with patch.object(os, "link", sync_link), ThreadPoolExecutor(max_workers=2) as pool:
+        futs = [pool.submit(cli._write_evidence, str(dest), f"payload-{i}", (), False) for i in (1, 2)]
+        for fut in futs:
+            try:
+                fut.result(timeout=6)
+                outcomes.append("ok")
+            except SystemExit as exc:
+                outcomes.append(f"exit:{exc.code}")
+    assert sorted(outcomes) == ["exit:2", "ok"]
+    assert dest.read_text(encoding="utf-8") in ("payload-1", "payload-2")
+
+
+def test_friendly_errors_bad_json_brief_locus_and_subms_roundtrip(tmp_path):
+    """Malformed evidence JSON / brief loci return JSON errors; sub-ms focus round-trips schema+check."""
+    wav = _sine(tmp_path / "tone.wav", seconds=1.0)
+    bad_ev = tmp_path / "bad.json"
+    bad_ev.write_text('{"schema": "truncated\n', encoding="utf-8")
+    bad_brief = tmp_path / "bad_brief.json"
+    bad_brief.write_text(json.dumps({"protect": [{"text": "x", "loci": [{"start": 0}]}]}), encoding="utf-8")
+    env, _ = _env(tmp_path)
+
+    p_chk = _run(["check", str(bad_ev)], env)
+    assert p_chk.returncode == 1
+    assert "not valid JSON" in json.loads(p_chk.stderr)["error"]
+
+    p_br = _run(["review", str(wav), "--brief", str(bad_brief), "--dry-run"], env)
+    assert p_br.returncode == 2
+    assert "'start' and 'end'" in json.loads(p_br.stderr)["error"]
+
+    p_sub = _run(["hear", str(wav), "--focus", "0.1-0.1004", "--dry-run"], env)
+    assert p_sub.returncode == 0, p_sub.stderr
+    ev = json.loads(p_sub.stdout)
+    jsonschema.validate(ev, SCHEMA)
+    assert ev["request"]["focus"]["end"] > ev["request"]["focus"]["start"]
+    assert ev["transport"][0]["duration_s"] > 0.0
+    ev_file = tmp_path / "subms.json"
+    ev_file.write_text(p_sub.stdout, encoding="utf-8")
+    p_chk2 = _run(["check", str(ev_file)], env)
+    assert p_chk2.returncode == 0, p_chk2.stderr
+    assert json.loads(p_chk2.stdout)["status"] == "verified"
+
+
+def test_unavailable_diff_stays_unchecked_across_compare_review_recheck_and_probe_never(tmp_path):
+    """Mixed sample rates leave differs/unchanged unchecked and probe-mode never emits partial."""
+    from agent_listening import tasks
+
+    def mk(name: str, sr: int, boost: bool) -> Path:
+        p = tmp_path / name
+        t = np.arange(4 * sr) / sr
+        sig = 0.12 * np.sin(2 * np.pi * 220 * t)
+        if boost:
+            sig[(t >= 1.0) & (t < 2.0)] *= 3.0
+        sf.write(p, sig.astype(np.float32), sr, subtype="PCM_24")
+        return p
+
+    a48 = mk("a48.wav", 48000, False)
+    b16 = mk("b16.wav", 16000, True)
+    claims_payload = {
+        "summary": "B louder",
+        "claims": [
+            {
+                "text": "B is louder than A during the middle note.",
+                "aspect": "dynamics",
+                "scale": "phrase",
+                "relation": "differs",
+                "loci": [{"clip": "A", "start": 1.0, "end": 2.0}, {"clip": "B", "start": 1.0, "end": 2.0}],
+                "basis": "audio",
+                "evidence_source": "heard",
+                "confidence": "high",
+            },
+            {
+                "text": "The level is the same in A and B during the middle note.",
+                "aspect": "dynamics",
+                "scale": "phrase",
+                "relation": "unchanged",
+                "loci": [{"clip": "A", "start": 1.0, "end": 2.0}, {"clip": "B", "start": 1.0, "end": 2.0}],
+                "basis": "audio",
+                "evidence_source": "heard",
+                "confidence": "high",
+            },
+        ],
+    }
+    env, _ = _env(tmp_path, FAKE_GEMINI_REPLY=_reply(tmp_path, claims_payload))
+
+    # 1. compare mixed-rate: both differs and unchanged remain unchecked with signal-difference n/a
+    p_cmp = _run(
+        [
+            "compare",
+            str(a48),
+            str(b16),
+            "--follow-up",
+            "0",
+            "--probe-mode",
+            "always",
+            "--visual-probe",
+            "never",
+        ],
+        env,
+    )
+    assert p_cmp.returncode == 0, p_cmp.stderr
+    ev_cmp = json.loads(p_cmp.stdout)
+    assert "DIFFERENCE_CHECK_UNAVAILABLE" in ev_cmp["limitations"]
+    for c in ev_cmp["claims"]:
+        assert c["status"] == "unchecked"
+        assert any(ch["name"] == "signal-difference" and ch["result"] == "n/a" for ch in c["checks"])
+
+    # 2. recheck_claims preserves unchecked / n/a on mixed-rate evidence
+    rechecked = tasks.recheck_claims(ev_cmp)
+    for c in rechecked["claims"]:
+        assert c["status"] == "unchecked"
+        assert any(ch["name"] == "signal-difference" and ch["result"] == "n/a" for ch in c["checks"])
+
+    # 3. review --before mixed-rate also keeps differs/unchanged unchecked
+    brief = tmp_path / "b.json"
+    brief.write_text(json.dumps({"goals": ["Keep middle note louder"]}), encoding="utf-8")
+    pass2 = _review_pass2([{"target": "g1", "verdict": "met", "claims": [0], "note": "louder"}])
+    env_r, _ = _env(tmp_path, FAKE_GEMINI_REPLIES=_replies_env(tmp_path, [claims_payload, pass2]))
+    p_rev = _run(
+        ["review", str(b16), "--before", str(a48), "--brief", str(brief), "--visual-probe", "never"],
+        env_r,
+    )
+    assert p_rev.returncode == 0, p_rev.stderr
+    ev_rev = json.loads(p_rev.stdout)
+    model_claims = [c for c in ev_rev["claims"] if c["origin"] == "model"]
+    assert all(c["status"] == "unchecked" for c in model_claims)
+    assert all(
+        any(ch["name"] == "signal-difference" and ch["result"] == "n/a" for ch in c["checks"])
+        for c in model_claims
+    )
+
+    # 4. compare --probe-mode never on mixed-rate emits partial, never "No perceptible acoustic difference"
+    p_never = _run(["compare", str(a48), str(b16), "--probe-mode", "never"], env)
+    assert p_never.returncode == 0, p_never.stderr
+    ev_never = json.loads(p_never.stdout)
+    jsonschema.validate(ev_never, SCHEMA)
+    assert ev_never["status"] == "partial"
+    assert "No perceptible acoustic difference" not in ev_never["summary"]
+    assert "unavailable" in ev_never["summary"].lower()
+
+
+def test_counterbalance_rejects_opposite_direction_and_accepts_swapped_equivalent(tmp_path):
+    """Opposite directions fail order-consistency; equivalent swapped phrasing passes."""
+    a, b = _compare_pair(tmp_path, [(1.0, 2.0, 3.0)])
+    base_claim = {
+        "aspect": "dynamics",
+        "scale": "phrase",
+        "relation": "differs",
+        "loci": [{"clip": "A", "start": 1.0, "end": 2.0}, {"clip": "B", "start": 1.0, "end": 2.0}],
+        "basis": "audio",
+        "evidence_source": "heard",
+        "confidence": "high",
+    }
+    up_p = tmp_path / "up.json"
+    dn_p = tmp_path / "dn.json"
+    eq_p = tmp_path / "eq.json"
+    up_p.write_text(
+        json.dumps({"summary": "B louder", "claims": [{**base_claim, "text": "B is louder than A."}]})
+    )
+    dn_p.write_text(
+        json.dumps({"summary": "B quieter", "claims": [{**base_claim, "text": "B is quieter than A."}]})
+    )
+    eq_p.write_text(
+        json.dumps({"summary": "A quieter", "claims": [{**base_claim, "text": "A is quieter than B."}]})
+    )
+
+    env_opp, _ = _env(tmp_path, FAKE_GEMINI_REPLY=str(up_p), FAKE_GEMINI_REPLY_SWAPPED=str(dn_p))
+    p_opp = _run(
+        ["compare", str(a), str(b), "--counterbalance", "--probe-mode", "always", "--follow-up", "0"],
+        env_opp,
+    )
+    assert p_opp.returncode == 0, p_opp.stderr
+    ev_opp = json.loads(p_opp.stdout)
+    assert ev_opp["claims"] == []
+    assert any(lim.startswith("ORDER_INCONSISTENT_INTERCEPTED") for lim in ev_opp["limitations"])
+
+    env_eq, _ = _env(tmp_path, FAKE_GEMINI_REPLY=str(up_p), FAKE_GEMINI_REPLY_SWAPPED=str(eq_p))
+    p_eq = _run(
+        ["compare", str(a), str(b), "--counterbalance", "--probe-mode", "always", "--follow-up", "0"],
+        env_eq,
+    )
+    assert p_eq.returncode == 0, p_eq.stderr
+    ev_eq = json.loads(p_eq.stdout)
+    assert len(ev_eq["claims"]) == 2
+    assert all(
+        any(ch["name"] == "order-consistency" and ch["result"] == "pass" for ch in c["checks"])
+        for c in ev_eq["claims"]
+    )
+
+
+def test_review_gates_missing_atomic_low_conf_and_uncited_met_in_both_paths(tmp_path):
+    """Missing atomic scores stay n/a; low-conf or uncited/irrelevant met verdicts downgrade to unclear."""
+    import http.server
+    import threading
+
+    wav = _sine(tmp_path / "a.wav", seconds=2.0)
+    brief = tmp_path / "brief.json"
+    brief.write_text(
+        json.dumps({"goals": ["the two parts imitate one another for the whole passage"]}), encoding="utf-8"
+    )
+
+    # Path 2 (direct model): uncited met -> downgraded to unclear
+    uncited = {
+        "summary": "all good",
+        "claims": [],
+        "assessments": [{"target": "g1", "verdict": "met", "claims": [], "note": "no support"}],
+    }
+    env_m, _ = _env(tmp_path, FAKE_GEMINI_REPLY=_reply(tmp_path, uncited))
+    p_m = _run(["review", str(wav), "--brief", str(brief), "--visual-probe", "never"], env_m)
+    assert p_m.returncode == 0, p_m.stderr
+    ev_m = json.loads(p_m.stdout)
+    assert ev_m["assessments"][0]["verdict"] == "unclear"
+    assert ev_m["assessments"][0]["claims"] == []
+
+    # Path 1 (Decisions API): missing q_0 atomic score + 0.26 met -> n/a check and unclear verdict
+    mode = {"probs": {"met": 0.26, "partly": 0.25, "not-met": 0.25, "unclear": 0.24}}
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, format, *args):
+            return
+
+        def do_POST(self):
+            body = json.loads(self.rfile.read(int(self.headers["Content-Length"])).decode("utf-8"))
+            answers = {
+                k: {"type": "choice", "probabilities": mode["probs"]}
+                for k in body["questions"]
+                if k.startswith("v_")
+            }
+            raw = json.dumps({"answers": answers}).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+    srv = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+    th = threading.Thread(target=srv.serve_forever, daemon=True)
+    th.start()
+    try:
+        r_aud = _reply(
+            tmp_path,
+            {
+                "summary": "amplitude difference",
+                "claims": [
+                    {
+                        "text": "Middle note gets louder",
+                        "aspect": "dynamics",
+                        "relation": "none",
+                        "basis": "audio",
+                        "scale": "phrase",
+                        "confidence": "low",
+                        "loci": [{"clip": "A", "start": 0.5, "end": 1.5}],
+                    }
+                ],
+            },
+        )
+        env_d, _ = _env(
+            tmp_path,
+            FAKE_GEMINI_REPLY=r_aud,
+            GEMINI_API_KEY="placeholder",
+            AGENT_LISTENING_DECISIONS_URL=f"http://127.0.0.1:{srv.server_port}/decisions",
+        )
+        p_d = _run(["review", str(wav), "--brief", str(brief), "--visual-probe", "never"], env_d)
+        assert p_d.returncode == 0, p_d.stderr
+        ev_d = json.loads(p_d.stdout)
+        assert ev_d["assessments"][0]["verdict"] == "unclear"
+        m_claim = next(c for c in ev_d["claims"] if c["origin"] == "model")
+        assert m_claim["confidence"] == "low"
+        assert any(
+            ch["name"] == "atomic-decision-check" and ch["result"] == "n/a" for ch in m_claim["checks"]
+        )
+
+        # Even if Decisions API returns 0.90 met, zero relevant imitation claims forces unclear!
+        mode["probs"] = {"met": 0.90, "partly": 0.04, "not-met": 0.03, "unclear": 0.03}
+        p_d2 = _run(["review", str(wav), "--brief", str(brief), "--visual-probe", "never"], env_d)
+        assert p_d2.returncode == 0, p_d2.stderr
+        ev_d2 = json.loads(p_d2.stdout)
+        assert ev_d2["assessments"][0]["verdict"] == "unclear"
+        assert ev_d2["assessments"][0]["claims"] == []
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_local_sidecar_abstention_silence_coverage_focus_and_onesided_loci(tmp_path):
+    """Sidecar local abstention stays partial; silence/75s coverage/focus spans/one-sided loci stay sound."""
+    import http.server
+    import threading
+
+    from agent_listening import evidence, tasks
+
+    sr = 16000
+    t_short = np.arange(2 * sr) / sr
+    tone = tmp_path / "tone.wav"
+    sf.write(tone, (0.2 * np.sin(2 * np.pi * 440 * t_short)).astype(np.float32), sr, subtype="PCM_16")
+    silent = tmp_path / "silent.wav"
+    sf.write(silent, np.zeros(4 * sr, dtype=np.float32), sr, subtype="PCM_16")
+    t_long = np.arange(75 * sr) / sr
+    long_wav = tmp_path / "long75.wav"
+    sf.write(long_wav, (0.2 * np.sin(2 * np.pi * 440 * t_long)).astype(np.float32), sr, subtype="PCM_16")
+
+    payload_box: dict[str, object] = {}
+
+    class SidecarH(http.server.BaseHTTPRequestHandler):
+        def log_message(self, format, *args):
+            return
+
+        def do_POST(self):
+            _ = self.rfile.read(int(self.headers.get("Content-Length") or 0))
+            raw = json.dumps(payload_box["resp"]).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+    srv = http.server.HTTPServer(("127.0.0.1", 0), SidecarH)
+    th = threading.Thread(target=srv.serve_forever, daemon=True)
+    th.start()
+    try:
+        sc_url = f"http://127.0.0.1:{srv.server_port}"
+        env, _ = _env(tmp_path)
+
+        # 1. Local sidecar below-threshold abstention MUST NOT force conformal-selective: pass
+        payload_box["resp"] = {
+            "latency_s": 0.02,
+            "physical": {"engine_version": "tier05-ns-v1.0", "duration_s": 2.0, "offset_s": 0.0},
+            "choice_decision": {
+                "task_family": "pulse",
+                "aspect": "rhythm",
+                "probs": {"A": 0.3599, "B": 0.6401},
+                "min_confidence": 0.65,
+                "min_margin": 0.30,
+                "detail": "borderline pulse",
+            },
+        }
+        p_ab = _run(
+            ["ask", str(tone), "Steady pulse? A. Yes B. No", "--preset", "local", "--sidecar", sc_url],
+            env,
+        )
+        assert p_ab.returncode == 0, p_ab.stderr
+        ev_ab = json.loads(p_ab.stdout)
+        jsonschema.validate(ev_ab, SCHEMA)
+        assert ev_ab["status"] == "partial"
+        assert ev_ab["answer"] is None
+        assert ev_ab["claims"] == []
+        assert "CONFORMAL_SELECTIVE_PREDICTION" not in ev_ab["limitations"]
+
+        # 2. Digital silence under host + sidecar must NOT fabricate pulse or simultaneous entries
+        payload_box["resp"] = {
+            "latency_s": 0.02,
+            "physical": {
+                "engine_version": "tier05-ns-v1.0",
+                "duration_s": 4.0,
+                "offset_s": 0.0,
+                "beats": {
+                    "available": True,
+                    "beat_count": 0,
+                    "beat_prob_p98": 0.0,
+                    "pulse_regularity_score": 0.0,
+                },
+            },
+            "hear_claims": [
+                {
+                    "text": "Beat-tracking analysis indicates free or irregular pulse.",
+                    "aspect": "rhythm",
+                    "scale": "phrase",
+                    "loci": [{"start": 0.0, "end": 4.0}],
+                }
+            ],
+            "hear_summary": "Beat-tracking analysis indicates free or irregular pulse.",
+        }
+        p_sil = _run(["hear", str(silent), "--preset", "host", "--sidecar", sc_url], env)
+        assert p_sil.returncode == 0, p_sil.stderr
+        ev_sil = json.loads(p_sil.stdout)
+        assert ev_sil["status"] == "partial"
+        assert ev_sil["claims"] == []
+        assert "HOST_MULTIMODAL_DEFERRED" in ev_sil["limitations"]
+
+        # 3. Long 75s recording: acoustic profile & explicit sidecar extractor spans stay bounded (no 0-75)
+        payload_box["resp"] = {
+            "latency_s": 0.02,
+            "physical": {
+                "engine_version": "tier05-ns-v1.0",
+                "duration_s": 75.0,
+                "offset_s": 0.0,
+                "polyphony": {
+                    "available": True,
+                    "n_notes": 12,
+                    "analyzed_start_s": 0.0,
+                    "analyzed_end_s": 60.0,
+                    "local_start_s": 0.0,
+                    "local_end_s": 60.0,
+                },
+                "beats": {
+                    "available": True,
+                    "beat_count": 10,
+                    "beat_prob_p98": 0.9,
+                    "analyzed_start_s": 11.25,
+                    "analyzed_end_s": 56.25,
+                    "local_start_s": 11.25,
+                    "local_end_s": 56.25,
+                },
+            },
+            "hear_claims": [
+                {
+                    "text": "Measured 12 pitched note events over 0.00-60.00 s.",
+                    "aspect": "texture",
+                    "scale": "section",
+                    "loci": [{"start": 0.0, "end": 60.0}],
+                },
+                {
+                    "text": "Beat-tracking analysis indicates regular steady pulse.",
+                    "aspect": "rhythm",
+                    "scale": "phrase",
+                    "loci": [{"start": 11.25, "end": 56.25}],
+                },
+            ],
+            "hear_summary": "Analyzed 60s AMT and 45s active beat window.",
+        }
+        p_long = _run(["hear", str(long_wav), "--preset", "host", "--sidecar", sc_url], env)
+        assert p_long.returncode == 0, p_long.stderr
+        ev_long = json.loads(p_long.stdout)
+        jsonschema.validate(ev_long, SCHEMA)
+        assert ev_long["status"] == "complete"
+        by_id = {c["id"]: c for c in ev_long["claims"]}
+        assert by_id["t05_h0"]["loci"] == [{"input": "A", "start": 0.0, "end": 60.0}]
+        assert by_id["t05_h1"]["loci"] == [{"input": "A", "start": 11.25, "end": 56.25}]
+        for c in ev_long["claims"]:
+            for loc in c["loci"]:
+                assert loc["end"] <= 60.0, c
+
+        # 4. Focus window with explicit analyzed_start_s/end_s never double-adds focus offset
+        payload_box["resp"] = {
+            "latency_s": 0.02,
+            "physical": {
+                "engine_version": "tier05-ns-v1.0",
+                "duration_s": 10.0,
+                "offset_s": 50.0,
+                "beats": {
+                    "available": True,
+                    "beat_count": 8,
+                    "beat_prob_p98": 0.9,
+                    "analyzed_start_s": 50.0,
+                    "analyzed_end_s": 60.0,
+                    "local_start_s": 0.0,
+                    "local_end_s": 10.0,
+                },
+            },
+            "choice_decision": {
+                "task_family": "pulse",
+                "aspect": "rhythm",
+                "probs": {"A": 0.92, "B": 0.08},
+                "min_confidence": 0.65,
+                "min_margin": 0.30,
+                "start_s": 0.0,
+                "end_s": 10.0,
+                "analyzed_start_s": 50.0,
+                "analyzed_end_s": 60.0,
+                "detail": "Steady pulse.",
+            },
+        }
+        p_foc = _run(
+            [
+                "ask",
+                str(long_wav),
+                "Steady pulse? A. Yes B. No",
+                "--focus",
+                "50-60",
+                "--preset",
+                "host",
+                "--sidecar",
+                sc_url,
+            ],
+            env,
+        )
+        assert p_foc.returncode == 0, p_foc.stderr
+        ev_foc = json.loads(p_foc.stdout)
+        assert ev_foc["claims"][0]["loci"] == [{"input": "A", "start": 50.0, "end": 60.0}]
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+    # 5. One-sided duration-tail / only_in diagnosis claim never produces an out-of-bounds locus on A
+    diff_m = evidence.Measurement(
+        id="m2",
+        kind="signal-difference",
+        inputs=("A", "B"),
+        method="agent-listening.audio/1",
+        params={},
+        result={
+            "available": True,
+            "lag_s": 0.0,
+            "diagnoses": [
+                {
+                    "start": 6.0,
+                    "end": 7.0,
+                    "aspect": "form",
+                    "change_kind": "duration-tail",
+                    "confidence": "high",
+                    "erb_margin_db": 0.0,
+                    "summary": "Audio present only in B (6.00-7.00 s).",
+                    "metrics": {"only_in": "B"},
+                }
+            ],
+        },
+    )
+    dclaims = tasks._diagnosis_claims(diff_m, "m2", duration_a=6.0, duration_b=7.0)
+    assert len(dclaims) == 1
+    assert dclaims[0].loci == (evidence.Locus(input="B", start=6.0, end=7.0),)
+
+
+def test_dsp_coordination_head_tail_time_base_visual_hint_and_choice_basis(tmp_path):
+    """Public CLI verifies 0.4s intro, B-only tail, visual_span_hint truncation, and threshold_basis."""
+    import http.server
+    import threading
+
+    from agent_listening import evidence, tasks
+
+    sr = 16000
+    t_body = np.arange(3 * sr) / sr
+    body = 0.2 * np.sin(2 * np.pi * 440 * t_body)
+    t_head = np.arange(int(0.4 * sr)) / sr
+    head = 0.35 * np.sin(2 * np.pi * 985 * t_head)
+    a_intro = np.concatenate([body, np.zeros(int(0.4 * sr))])
+    b_intro = np.concatenate([head, body])
+    pa_intro, pb_intro = tmp_path / "intro_a.wav", tmp_path / "intro_b.wav"
+    sf.write(pa_intro, a_intro.astype(np.float32), sr, subtype="PCM_16")
+    sf.write(pb_intro, b_intro.astype(np.float32), sr, subtype="PCM_16")
+    env, _ = _env(tmp_path)
+
+    # 1. Public CLI on 0.4s audible intro in B: B-only locus at 0..~0.4 (not shifted by +0.4 lag!)
+    p_head = _run(["compare", str(pa_intro), str(pb_intro)], env)
+    assert p_head.returncode == 0, p_head.stderr
+    ev_head = json.loads(p_head.stdout)
+    jsonschema.validate(ev_head, SCHEMA)
+    assert ev_head["claims"], ev_head
+    head_claims = [c for c in ev_head["claims"] if "only in B" in c["text"]]
+    assert head_claims, ev_head["claims"]
+    assert all(len(c["loci"]) == 1 and c["loci"][0]["input"] == "B" for c in head_claims)
+    assert head_claims[0]["loci"][0]["start"] < 0.1
+    assert head_claims[0]["loci"][0]["end"] <= 0.45
+
+    # Host compare on 0.4s audible intro attaches SPEC_B over B's head (no +lag shift)
+    p_head_host = _run(["compare", str(pa_intro), str(pb_intro), "--preset", "host"], env)
+    assert p_head_host.returncode == 0, p_head_host.stderr
+    ev_hh = json.loads(p_head_host.stdout)
+    jsonschema.validate(ev_hh, SCHEMA)
+    spec_b_head = [m for m in ev_hh["measurements"] if m["kind"] == "visual-probe" and m["inputs"] == ["B"]]
+    if spec_b_head:
+        assert spec_b_head[0]["result"]["offset_s"] < 0.1
+        assert spec_b_head[0]["result"]["duration_s"] <= 0.45
+
+    # 2. Public CLI on audible B-only tail: B-only locus strictly inside B's tail, never A past EOF
+    t_tail = np.arange(1 * sr) / sr
+    tail = 0.25 * np.sin(2 * np.pi * 660 * t_tail)
+    pa_t, pb_t = tmp_path / "tail_a.wav", tmp_path / "tail_b.wav"
+    sf.write(pa_t, body.astype(np.float32), sr, subtype="PCM_16")
+    sf.write(pb_t, np.concatenate([body, tail]).astype(np.float32), sr, subtype="PCM_16")
+    p_tail = _run(["compare", str(pa_t), str(pb_t)], env)
+    assert p_tail.returncode == 0, p_tail.stderr
+    ev_tail = json.loads(p_tail.stdout)
+    jsonschema.validate(ev_tail, SCHEMA)
+    tail_claims = [c for c in ev_tail["claims"] if "only in B" in c["text"]]
+    assert tail_claims
+    assert all(len(c["loci"]) == 1 and c["loci"][0]["input"] == "B" for c in tail_claims)
+    assert tail_claims[0]["loci"][0]["start"] >= 2.95 and tail_claims[0]["loci"][0]["end"] <= 4.0
+
+    # 3. visual_span_hint with truncation: host compare consumes span & records truncation
+    t45 = np.arange(45 * sr) / sr
+    rng = np.random.default_rng(7)
+    base45 = 0.15 * np.sin(2 * np.pi * 220 * t45)
+    mod45 = base45.copy()
+    mod45[int(2 * sr) : int(5 * sr)] = 0.20 * rng.standard_normal(3 * sr)
+    mod45[int(38 * sr) : int(41 * sr)] = 0.20 * rng.standard_normal(3 * sr)
+    pa45, pb45 = tmp_path / "long45_a.wav", tmp_path / "long45_b.wav"
+    sf.write(pa45, base45.astype(np.float32), sr, subtype="PCM_16")
+    sf.write(pb45, mod45.astype(np.float32), sr, subtype="PCM_16")
+    p_trunc = _run(["compare", str(pa45), str(pb45), "--preset", "host"], env)
+    assert p_trunc.returncode == 0, p_trunc.stderr
+    ev_tr = json.loads(p_trunc.stdout)
+    jsonschema.validate(ev_tr, SCHEMA)
+    vp_diff = next(
+        m
+        for m in ev_tr["measurements"]
+        if m["kind"] == "visual-probe" and m["result"]["probe_type"] == "SPEC_DIFF"
+    )
+    assert vp_diff["result"].get("truncated") is True
+    assert vp_diff["result"].get("omitted_regions")
+    assert any(lim.startswith("VISUAL_PROBE_TRUNCATED") for lim in ev_tr["limitations"])
+
+    # 4. _difference_regions keeps time_base==owner strictly on owner without adding lag
+    diff_tb = evidence.Measurement(
+        id="m2",
+        kind="signal-difference",
+        inputs=("A", "B"),
+        method="test",
+        params={},
+        result={
+            "available": True,
+            "lag_s": 0.4,
+            "global_change": False,
+            "regions": [
+                {"start": 0.0, "end": 0.4, "only_in": "B", "position": "head", "time_base": "B"},
+                {"start": 1.0, "end": 2.0, "peak_db": -5.0},
+            ],
+            "spectral": {"available": False},
+        },
+    )
+    regs, _, _, _ = tasks._difference_regions(diff_tb)
+    assert regs["A"] == [(1.0, 2.0)]
+    assert regs["B"] == [(0.0, 0.4), (1.4, 2.4)]
+
+    # 5. choice_decision threshold_basis / risk_guarantee / pilot_family_n recorded in check detail
+    class BasisH(http.server.BaseHTTPRequestHandler):
+        def log_message(self, format, *args):
+            return
+
+        def do_POST(self):
+            _ = self.rfile.read(int(self.headers.get("Content-Length") or 0))
+            body = json.dumps(
+                {
+                    "latency_s": 0.01,
+                    "physical": {"engine_version": "tier05-ns-v1.0", "duration_s": 3.0, "offset_s": 0.0},
+                    "choice_decision": {
+                        "task_family": "pulse",
+                        "aspect": "rhythm",
+                        "probs": {"A": 0.92, "B": 0.08},
+                        "min_confidence": 0.65,
+                        "min_margin": 0.30,
+                        "threshold_basis": "heuristic_uncalibrated",
+                        "risk_guarantee": False,
+                        "pilot_family_n": 0,
+                        "analyzed_start_s": 0.0,
+                        "analyzed_end_s": 3.0,
+                        "detail": "Steady pulse.",
+                    },
+                }
+            ).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    srv = http.server.HTTPServer(("127.0.0.1", 0), BasisH)
+    th = threading.Thread(target=srv.serve_forever, daemon=True)
+    th.start()
+    try:
+        p_b = _run(
+            [
+                "ask",
+                str(pa_t),
+                "Steady pulse? A. Yes B. No",
+                "--preset",
+                "host",
+                "--sidecar",
+                f"http://127.0.0.1:{srv.server_port}",
+            ],
+            env,
+        )
+        assert p_b.returncode == 0, p_b.stderr
+        ev_b = json.loads(p_b.stdout)
+        crc_chk = next(ch for ch in ev_b["claims"][0]["checks"] if ch["name"] == "conformal-selective")
+        assert "basis=heuristic_uncalibrated" in crc_chk["detail"]
+        assert "risk_guarantee=False" in crc_chk["detail"]
+        assert "pilot_n=0" in crc_chk["detail"]
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_compare_counterbalance_deterministic_only_in_head_tail_and_signed(tmp_path):
+    """Counterbalanced deterministic pre-screen preserves B-only tail, A-only head, and signed gain."""
+    sr = 24000
+    t = np.arange(5 * sr) / sr
+    base = 0.15 * np.sin(2 * np.pi * (220 * t + 34 * t**2)) * np.sin(np.pi * t / 5) ** 2
+    boosted = base * np.where((t >= 1) & (t < 2), 3.0, 1.0)
+    added = 0.55 * np.sin(2 * np.pi * 660 * t[: sr // 2]) * np.hanning(sr // 2)
+    wa = tmp_path / "a.wav"
+    wb = tmp_path / "b.wav"
+    wtail = tmp_path / "tail.wav"
+    whead = tmp_path / "head.wav"
+    sf.write(wa, base, sr, subtype="FLOAT")
+    sf.write(wb, boosted, sr, subtype="FLOAT")
+    sf.write(wtail, np.r_[base, added], sr, subtype="FLOAT")
+    sf.write(whead, np.r_[added, base], sr, subtype="FLOAT")
+    env, _ = _env(tmp_path)
+
+    # 1. B-only 0.5 s tail survives --counterbalance --probe-mode never with B [5.0, 5.5]
+    p_tail = _run(
+        [
+            "compare",
+            str(wa),
+            str(wtail),
+            "--preset",
+            "host",
+            "--probe-mode",
+            "never",
+            "--visual-probe",
+            "never",
+            "--counterbalance",
+        ],
+        env,
+    )
+    assert p_tail.returncode == 0, p_tail.stderr
+    ev_tail = json.loads(p_tail.stdout)
+    jsonschema.validate(ev_tail, SCHEMA)
+    assert not any(lim.startswith("ORDER_INCONSISTENT_INTERCEPTED") for lim in ev_tail["limitations"])
+    assert len(ev_tail["claims"]) == 1
+    m0 = ev_tail["claims"][0]
+    assert m0["loci"] == [{"input": "B", "start": 5.0, "end": 5.5}]
+    assert any(ch["name"] == "order-consistency" and ch["result"] == "pass" for ch in m0["checks"])
+    assert "Audio present only in B" in ev_tail["summary"]
+
+    # 2. A-only 0.5 s head survives --counterbalance --probe-mode never with A [0.0, 0.5]
+    p_head = _run(
+        [
+            "compare",
+            str(whead),
+            str(wa),
+            "--preset",
+            "host",
+            "--probe-mode",
+            "never",
+            "--visual-probe",
+            "never",
+            "--counterbalance",
+        ],
+        env,
+    )
+    assert p_head.returncode == 0, p_head.stderr
+    ev_head = json.loads(p_head.stdout)
+    jsonschema.validate(ev_head, SCHEMA)
+    assert not any(lim.startswith("ORDER_INCONSISTENT_INTERCEPTED") for lim in ev_head["limitations"])
+    assert any(
+        loc["input"] == "A" and loc["start"] <= 0.1 and loc["end"] >= 0.4
+        for c in ev_head["claims"]
+        for loc in c["loci"]
+    )
+    assert any(
+        ch["name"] == "order-consistency" and ch["result"] == "pass"
+        for c in ev_head["claims"]
+        for ch in c["checks"]
+    )
+
+    # 3. Signed gain boost in shared region survives --counterbalance --probe-mode never
+    p_gain = _run(
+        [
+            "compare",
+            str(wa),
+            str(wb),
+            "--preset",
+            "host",
+            "--probe-mode",
+            "never",
+            "--visual-probe",
+            "never",
+            "--counterbalance",
+        ],
+        env,
+    )
+    assert p_gain.returncode == 0, p_gain.stderr
+    ev_gain = json.loads(p_gain.stdout)
+    assert len(ev_gain["claims"]) >= 1
+    assert any(
+        ch["name"] == "order-consistency" and ch["result"] == "pass"
+        for c in ev_gain["claims"]
+        for ch in c["checks"]
+    )
+
+
+def test_compare_counterbalance_bilingual_compound_spatial_and_magnitude(tmp_path):
+    """CLI compare --counterbalance enforces bilingual, compound, spatial, and magnitude consistency."""
+    a, b = _compare_pair(tmp_path, [(1.0, 2.0, 3.0)])
+
+    def mk_claim(text: str, aspect: str = "dynamics") -> dict[str, object]:
+        return {
+            "text": text,
+            "aspect": aspect,
+            "scale": "phrase",
+            "relation": "differs",
+            "loci": [{"clip": "A", "start": 1.0, "end": 2.0}, {"clip": "B", "start": 1.0, "end": 2.0}],
+            "basis": "audio",
+            "confidence": "high",
+        }
+
+    def run_pair(tag: str, c1: list[dict[str, object]], c2: list[dict[str, object]]) -> dict[str, object]:
+        p1 = tmp_path / f"{tag}_1.json"
+        p2 = tmp_path / f"{tag}_2.json"
+        p1.write_text(json.dumps({"summary": c1[0]["text"], "claims": c1}, ensure_ascii=False))
+        p2.write_text(json.dumps({"summary": c2[0]["text"], "claims": c2}, ensure_ascii=False))
+        env, _ = _env(tmp_path, FAKE_GEMINI_REPLY=str(p1), FAKE_GEMINI_REPLY_SWAPPED=str(p2))
+        proc = _run(
+            [
+                "compare",
+                str(a),
+                str(b),
+                "--counterbalance",
+                "--probe-mode",
+                "always",
+                "--visual-probe",
+                "never",
+                "--follow-up",
+                "0",
+            ],
+            env,
+        )
+        assert proc.returncode == 0, proc.stderr
+        return json.loads(proc.stdout)
+
+    # Positive bilingual controls pass
+    ev_zh = run_pair("zh_ctrl", [mk_claim("B比A更响。")], [mk_claim("A比B更轻。")])
+    assert len(ev_zh["claims"]) == 2
+    assert all(
+        any(ch["name"] == "order-consistency" and ch["result"] == "pass" for ch in c["checks"])
+        for c in ev_zh["claims"]
+    )
+    ev_comma = run_pair("zh_comma", [mk_claim("与B相比\uff0cA的表现更响。")], [mk_claim("B比A更轻。")])
+    assert len(ev_comma["claims"]) == 2
+    assert all(
+        any(ch["name"] == "order-consistency" and ch["result"] == "pass" for ch in c["checks"])
+        for c in ev_comma["claims"]
+    )
+
+    # Negative cases are hard-intercepted
+    for tag, c1, c2 in (
+        (
+            "hidden_contra",
+            [mk_claim("B is louder than A.")],
+            [mk_claim("B is louder than A."), mk_claim("B is quieter than A.")],
+        ),
+        (
+            "compound_conflict",
+            [mk_claim("Clip B is brighter and its pitch is higher than clip A.", "pitch")],
+            [mk_claim("Clip B is darker but its pitch is higher than clip A.", "pitch")],
+        ),
+        (
+            "spatial_cross_dim",
+            [mk_claim("In B the clarinet is panned left.", "space")],
+            [mk_claim("In B the clarinet is drier.", "space")],
+        ),
+        (
+            "bad_magnitude",
+            [mk_claim("B is louder than A by +3 dB.")],
+            [mk_claim("B is louder than A by +15 dB.")],
+        ),
+    ):
+        ev_bad = run_pair(tag, c1, c2)
+        assert ev_bad["claims"] == [], tag
+        assert any(lim.startswith("ORDER_INCONSISTENT_INTERCEPTED") for lim in ev_bad["limitations"]), tag
+
+    # Non-corroborating denial stays n/a, never pass
+    ev_denial = run_pair("denial", [mk_claim("B is louder than A.")], [mk_claim("B is not quieter than A.")])
+    assert len(ev_denial["claims"]) == 2
+    assert all(
+        any(ch["name"] == "order-consistency" and ch["result"] == "n/a" for ch in c["checks"])
+        for c in ev_denial["claims"]
+    )
+
+
+def test_review_both_paths_and_recheck_gate_denial_context_direction_and_negative_goals(tmp_path):
+    """Both review paths and recheck reject bad met claims while preserving positive and negative goals."""
+    import http.server
+    import threading
+
+    from agent_listening import tasks
+
+    wav = _sine(tmp_path / "a.wav", seconds=3.0)
+
+    class AlwaysMetDecisions(http.server.BaseHTTPRequestHandler):
+        def log_message(self, format, *args):
+            return
+
+        def do_POST(self):
+            body = json.loads(self.rfile.read(int(self.headers["Content-Length"])).decode("utf-8"))
+            answers = {
+                k: (
+                    {
+                        "type": "choice",
+                        "probabilities": {"met": 1.0, "partly": 0.0, "not-met": 0.0, "unclear": 0.0},
+                    }
+                    if k.startswith("v_")
+                    else {"type": "noul", "noul": 0.96}
+                )
+                for k in body["questions"]
+            }
+            raw = json.dumps({"answers": answers}).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+    srv = http.server.HTTPServer(("127.0.0.1", 0), AlwaysMetDecisions)
+    th = threading.Thread(target=srv.serve_forever, daemon=True)
+    th.start()
+    try:
+        cases = [
+            (
+                "contradicted_imitation",
+                "The two parts should imitate one another.",
+                "The two parts never imitate one another; they sustain unrelated melodies.",
+                "motif",
+                "audio",
+                "unclear",
+            ),
+            (
+                "zh_imitation_denied",
+                "高低声部应以卡农方式互相模仿。",
+                "这两个声部没有任何卡农式模仿。",
+                "motif",
+                "audio",
+                "unclear",
+            ),
+            (
+                "zh_imitation_supported",
+                "高低声部应以卡农方式互相模仿。",
+                "低音提出主题\uff0c高音相隔一拍精确模仿。",
+                "motif",
+                "audio",
+                "met",
+            ),
+            (
+                "context_only",
+                "Keep the solo melody brighter.",
+                "The score notes say the solo melody is brighter.",
+                "timbre",
+                "context",
+                "unclear",
+            ),
+            (
+                "dynamics_wrong_dir",
+                "The melody should be louder.",
+                "The melody sounds quieter.",
+                "dynamics",
+                "audio",
+                "unclear",
+            ),
+            (
+                "brightness_wrong_dir",
+                "The melody should be brighter.",
+                "The melody is decidedly darker.",
+                "timbre",
+                "audio",
+                "unclear",
+            ),
+            (
+                "avoid_distortion_met",
+                "Avoid distortion and clipping.",
+                "No distortion or clipping heard; the signal stays clean.",
+                "production",
+                "audio",
+                "met",
+            ),
+            (
+                "avoid_distortion_zh_met",
+                "避免失真和削波。",
+                "未听到失真或削波\uff0c声音干净。",
+                "production",
+                "audio",
+                "met",
+            ),
+            (
+                "avoid_distortion_violated",
+                "Avoid distortion and clipping.",
+                "Heavy clipping distortion occurs across the phrase.",
+                "production",
+                "audio",
+                "unclear",
+            ),
+        ]
+        for tag, goal, heard, aspect, basis, expected in cases:
+            bf = tmp_path / f"{tag}_brief.json"
+            bf.write_text(json.dumps({"goals": [goal]}, ensure_ascii=False), encoding="utf-8")
+            payload = {
+                "summary": "Review met.",
+                "claims": [
+                    {
+                        "text": heard,
+                        "aspect": aspect,
+                        "scale": "phrase",
+                        "relation": "none",
+                        "basis": basis,
+                        "confidence": "high",
+                        "loci": [{"clip": "A", "start": 0.5, "end": 2.0}],
+                    }
+                ],
+                "assessments": [
+                    {"target": "g1", "verdict": "met", "claims": [0], "note": "Model assessment"}
+                ],
+            }
+            rep_p = tmp_path / f"{tag}_reply.json"
+            rep_p.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+            rep = str(rep_p)
+            # Path 2: direct model review
+            env_m, _ = _env(tmp_path, FAKE_GEMINI_REPLY=rep)
+            pm = _run(["review", str(wav), "--brief", str(bf), "--visual-probe", "never"], env_m)
+            assert pm.returncode == 0, (tag, pm.stderr)
+            evm = json.loads(pm.stdout)
+            assert evm["assessments"][0]["verdict"] == expected, (tag, "path2", evm["assessments"])
+            if expected != "met":
+                assert "g1=unclear" in evm["summary"], (tag, evm["summary"])
+
+            # Path 1: Tier 1 Decisions API conformal review
+            env_d, _ = _env(
+                tmp_path,
+                FAKE_GEMINI_REPLY=rep,
+                GEMINI_API_KEY="placeholder",
+                AGENT_LISTENING_DECISIONS_URL=f"http://127.0.0.1:{srv.server_port}/decisions",
+            )
+            pd = _run(["review", str(wav), "--brief", str(bf), "--visual-probe", "never"], env_d)
+            assert pd.returncode == 0, (tag, pd.stderr)
+            evd = json.loads(pd.stdout)
+            assert evd["assessments"][0]["verdict"] == expected, (tag, "path1", evd["assessments"])
+
+            # Recheck: forcing a stale met verdict into the saved evidence produces the same gated verdict
+            stale = dict(evm)
+            stale["assessments"] = [{"target": "g1", "verdict": "met", "claims": ["c0"], "note": "Stale met"}]
+            stale["summary"] = "Stale met summary."
+            rechecked = tasks.recheck_claims(stale)
+            assert rechecked["assessments"][0]["verdict"] == expected, (
+                tag,
+                "recheck",
+                rechecked["assessments"],
+            )
+            if expected != "met":
+                assert "g1=unclear" in rechecked["summary"], (tag, rechecked["summary"])
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_review_stl_hard_failure_constraints_and_target_isolation_both_paths_and_recheck(tmp_path):
+    """Hard STL failure forces not-met on that protection ID only, across both paths and recheck."""
+    import http.server
+    import threading
+
+    from agent_listening import tasks
+
+    sr = 24000
+    t = np.arange(5 * sr) / sr
+    a = 0.15 * np.sin(2 * np.pi * (220 * t + 34 * t**2)) * np.sin(np.pi * t / 5) ** 2
+    b = a * np.where((t >= 1) & (t < 2), 3.0, 1.0)
+    wa = tmp_path / "before.wav"
+    wb = tmp_path / "after.wav"
+    sf.write(wa, a, sr, subtype="FLOAT")
+    sf.write(wb, b, sr, subtype="FLOAT")
+
+    brief = tmp_path / "brief.json"
+    brief.write_text(
+        json.dumps(
+            {
+                "goals": [
+                    "Make the 1-2 s passage louder.",
+                    "Avoid stationary narrowband whistling resonance.",
+                ],
+                "protect": [
+                    {
+                        "id": "p1 lead",
+                        "text": "keep the first melody unchanged",
+                        "loci": [{"start": 1.0, "end": 2.0, "voice": "flute"}],
+                    },
+                    {
+                        "id": "p1",
+                        "text": "keep the ending unchanged",
+                        "loci": [{"start": 3.0, "end": 4.5, "voice": "flute"}],
+                    },
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    class AlwaysMetDecisions(http.server.BaseHTTPRequestHandler):
+        def log_message(self, format, *args):
+            return
+
+        def do_POST(self):
+            body = json.loads(self.rfile.read(int(self.headers["Content-Length"])).decode("utf-8"))
+            answers = {
+                k: (
+                    {
+                        "type": "choice",
+                        "probabilities": {"met": 1.0, "partly": 0.0, "not-met": 0.0, "unclear": 0.0},
+                    }
+                    if k.startswith("v_")
+                    else {"type": "noul", "noul": 0.97}
+                )
+                for k in body["questions"]
+            }
+            raw = json.dumps({"answers": answers}).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+    srv = http.server.HTTPServer(("127.0.0.1", 0), AlwaysMetDecisions)
+    th = threading.Thread(target=srv.serve_forever, daemon=True)
+    th.start()
+    try:
+        unrelated_claim = {
+            "text": "The bass has a faster attack.",
+            "aspect": "articulation",
+            "scale": "phrase",
+            "relation": "none",
+            "basis": "audio",
+            "confidence": "high",
+            "loci": [{"clip": "B", "start": 1.0, "end": 2.0, "voice": "bass"}],
+        }
+        # Path 1 (Decisions API) with and without unrelated bass claim
+        for idx, pass1_claims in enumerate(([], [unrelated_claim])):
+            rep_p = tmp_path / f"stl_d_{idx}.json"
+            rep_p.write_text(
+                json.dumps({"summary": "All protections retained.", "claims": pass1_claims}),
+                encoding="utf-8",
+            )
+            rep = str(rep_p)
+            env_d, _ = _env(
+                tmp_path,
+                FAKE_GEMINI_REPLY=rep,
+                GEMINI_API_KEY="placeholder",
+                AGENT_LISTENING_DECISIONS_URL=f"http://127.0.0.1:{srv.server_port}/decisions",
+            )
+            proc = _run(
+                ["review", str(wb), "--before", str(wa), "--brief", str(brief), "--visual-probe", "never"],
+                env_d,
+            )
+            assert proc.returncode == 0, proc.stderr
+            ev = json.loads(proc.stdout)
+            by_t = {item["target"]: item for item in ev["assessments"]}
+            assert by_t["p1 lead"]["verdict"] == "not-met", by_t
+            assert by_t["p1 lead"]["claims"] == ["stl_0"], by_t["p1 lead"]
+            assert by_t["p1"]["verdict"] == "met", by_t
+            assert "stl_1" in by_t["p1"]["claims"], by_t["p1"]
+            assert by_t["g1"]["verdict"] == "met", by_t
+            assert by_t["g2"]["verdict"] == "met", by_t
+            assert "p1 lead=not-met" in ev["summary"]
+
+        # Path 2 (direct model Pass 2 claiming all targets met, citing unrelated claim or failed stl_0)
+        pass1_p2 = {"summary": "Listening pass.", "claims": [unrelated_claim]}
+        # Assessable order: [0]=c0, [1]=d0, [2..7]=m0..m5 (m3=idx 5), [8]=stl_0, [9]=stl_1
+        pass2_p2 = _review_pass2(
+            [
+                {"target": "g1", "verdict": "met", "claims": [1], "note": "Louder."},
+                {"target": "g2", "verdict": "met", "claims": [5], "note": "No whistling."},
+                {"target": "p1 lead", "verdict": "met", "claims": [0], "note": "Retained."},
+                {"target": "p1", "verdict": "met", "claims": [9], "note": "Retained."},
+            ],
+            summary="The protection has been retained.",
+        )
+        p2_dir = tmp_path / "p1"
+        p2_dir.mkdir()
+        env_m, _ = _env(p2_dir, FAKE_GEMINI_REPLIES=_replies_env(p2_dir, [pass1_p2, pass2_p2]))
+        pm = _run(
+            ["review", str(wb), "--before", str(wa), "--brief", str(brief), "--visual-probe", "never"],
+            env_m,
+        )
+        assert pm.returncode == 0, pm.stderr
+        evm = json.loads(pm.stdout)
+        by_tm = {item["target"]: item for item in evm["assessments"]}
+        assert by_tm["p1 lead"]["verdict"] == "not-met", by_tm
+        assert by_tm["p1 lead"]["claims"] == ["stl_0"], by_tm["p1 lead"]
+        assert by_tm["p1"]["verdict"] == "met", by_tm
+        assert by_tm["g1"]["verdict"] == "met", by_tm
+        assert by_tm["g2"]["verdict"] == "met", by_tm
+        assert "The protection has been retained." not in evm["summary"]
+        assert "p1 lead=not-met" in evm["summary"]
+
+        # Recheck enforces the same hard STL constraint even on stale met evidence
+        stale = dict(evm)
+        stale["assessments"] = [
+            {**item, "verdict": "met", "claims": ["c0"] if item["target"] == "p1 lead" else item["claims"]}
+            for item in evm["assessments"]
+        ]
+        stale["summary"] = "The protection has been retained."
+        rechecked = tasks.recheck_claims(stale)
+        by_tr = {item["target"]: item for item in rechecked["assessments"]}
+        assert by_tr["p1 lead"]["verdict"] == "not-met" and by_tr["p1 lead"]["claims"] == ["stl_0"]
+        assert by_tr["p1"]["verdict"] == "met"
+        assert by_tr["g1"]["verdict"] == "met"
+        assert by_tr["g2"]["verdict"] == "met"
+        assert "p1 lead=not-met" in rechecked["summary"]
+    finally:
+        srv.shutdown()
+        srv.server_close()
